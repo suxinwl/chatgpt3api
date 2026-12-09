@@ -17,6 +17,11 @@ from utils.helper import CODEX_IMAGE_MODEL, WEB_IMAGE_MODELS
 
 
 FALLBACK_CHAT_MODELS = [
+    # ChatGPT/Codex accounts currently advertise these exact Web model slugs.
+    "gpt-6",
+    "gpt-6.1-sol-wm",
+    "gpt-6-2",
+    "gpt-6.2-sol-wm",
     "gpt-5.6",
     "auto",
 ]
@@ -100,7 +105,7 @@ def _chat_models_from_accounts(accounts: list[dict[str, Any]]) -> list[str]:
     for account in accounts:
         if not account_service._is_account_selectable(
             account, allow_limited=True, allow_image_pending=True,
-        ) or account_service._normalize_source_type(account.get("source_type")) != "web":
+        ) or account_service._normalize_source_type(account.get("source_type")) not in {"web", "codex"}:
             continue
         for model in _normalize_list(account.get("available_models")):
             if model not in models:
@@ -156,6 +161,11 @@ class ModelCatalogService:
             for model in image_models
             if model == CODEX_IMAGE_MODEL or model.endswith(f"-{CODEX_IMAGE_MODEL}")
         ]
+        gif_models = [
+            model
+            for model in _normalize_list(settings.get("gif_models"))
+            if model in image_models
+        ]
         defaults = {
             "chat_model": "auto" if "auto" in chat_models else chat_models[0],
             "image_model": "gpt-image-2" if "gpt-image-2" in image_models else image_models[0],
@@ -167,6 +177,8 @@ class ModelCatalogService:
                 model: "通过 ChatGPT 官网自动路由生图，实际引擎由官网和账号权限决定，不能强制指定 Flare 或 Sunburst。"
                 for model in WEB_IMAGE_MODELS[1:] if model in image_models
             },
+            "gif_models": gif_models,
+            "image_max_n": config.image_max_n,
         }
         source = {"chat": chat_source, "image": image_source}
         revision_payload = {
@@ -188,6 +200,8 @@ class ModelCatalogService:
                 image_upscale=capabilities["image_upscale"],
                 high_resolution_image_models=tuple(high_resolution_models),
                 image_model_notes=capabilities["image_model_notes"],
+                gif_models=tuple(gif_models),
+                image_max_n=capabilities["image_max_n"],
             ),
             source=ModelCatalogSource(**source),
         )

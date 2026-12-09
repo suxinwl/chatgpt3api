@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v3.2.4-111827" alt="Version v3.2.4" />
+  <img src="https://img.shields.io/badge/version-v3.2.11-111827" alt="Version v3.2.11" />
   <img src="https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white" alt="Python 3.13" />
   <img src="https://img.shields.io/badge/Vue-3-4FC08D?logo=vue.js&logoColor=white" alt="Vue 3" />
   <img src="https://img.shields.io/badge/PostgreSQL-18-4169E1?logo=postgresql&logoColor=white" alt="PostgreSQL 18" />
@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/suxinwl/chatgpt3api/releases/tag/v3.2.4">v3.2.4 Release</a>
+  <a href="https://github.com/suxinwl/chatgpt3api/releases/tag/v3.2.11">v3.2.11 Release</a>
   · <a href="./CHANGELOG.md">更新说明</a>
   · <a href="./docs/README.md">维护文档</a>
 </p>
@@ -39,21 +39,6 @@
   &nbsp;&nbsp;·&nbsp;&nbsp; <a href="https://api.klong.lat">生图 API：小量 ¥0.02/张 · 中转 ¥0.01/张 · 大量/企业 ¥0.009/张</a>
 </p>
 
-## 赞助商
-
-<table width="100%">
-  <tr>
-    <td align="center" valign="middle">
-      <a href="https://www.ipwo.net/?ref=githubchatgpt2api"><img src="docs/images/IPWO.png" width="100%" alt="IPWO住宅代理"></a>
-    </td>
-  </tr>
-  <tr>
-    <td valign="middle">
-      &nbsp;<strong><a href="https://www.ipwo.net/?ref=githubchatgpt2api"><u>IPWO</u></a></strong>&nbsp;覆盖195+地区动态住宅代理、静态住宅代理和不限量住宅代理支持HTTP、HTTPS及SOCKS5协议，为AI应用、多账号管理、自动化及海外网络访问提供灵活的代理解决方案。专属折扣码：<strong>0205</strong>
-    </td>
-  </tr>
-</table>
-
 ## 快速部署
 
 本仓库基于 [yukkcat/chatgpt2api](https://github.com/yukkcat/chatgpt2api)，发布镜像为 `ghcr.io/suxinwl/chatgpt3api:latest`。部署和在线更新使用本仓库的发布版本。
@@ -66,10 +51,10 @@ curl -fsSL https://raw.githubusercontent.com/suxinwl/chatgpt3api/main/deploy/ins
 
 安装时可选择 SQLite、本地 PostgreSQL 18 容器或已有 PostgreSQL URL。SQLite 无需额外配置；本地 PostgreSQL 由 Compose 自动启动并持久化。
 
-固定安装 `v3.2.4`：
+固定安装 `v3.2.11`：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/suxinwl/chatgpt3api/v3.2.4/deploy/install.sh | sudo bash -s -- --branch v3.2.4
+curl -fsSL https://raw.githubusercontent.com/suxinwl/chatgpt3api/v3.2.11/deploy/install.sh | sudo bash -s -- --branch v3.2.11
 ```
 
 ### Docker Compose
@@ -197,9 +182,9 @@ curl http://localhost:3000/v1/images/generations \
 
 实际可用模型以上游账号和 `/v1/models` 返回值为准。
 
-添加或同步 Web 账号后，控制台会显示官网返回的聊天模型标识；新型号无需修改前端列表。未取得模型目录时使用账号默认型号，均不可用时回退到 `gpt-5.6`、`auto`。手动设置的模型目录优先。
+添加或同步 Web/Codex 账号后，控制台会显示官网返回的聊天模型标识；新型号无需修改前端列表。当前内置兼容目录包含 `gpt-6`、`gpt-6.1-sol-wm`、`gpt-6-2` 和 `gpt-6.2-sol-wm`。未取得模型目录时使用这些型号，再回退到 `gpt-5.6`、`auto`。手动设置的模型目录优先。
 
-图片支持 `gpt-image-2`、`gpt-image-2.5`、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst`。2.5 和 2.6 系列通过 ChatGPT 官网 `auto` 路由兼容生成与编辑，实际引擎、能力和权限由官网与账号决定，不能仅凭兼容标识强制指定 Flare 或 Sunburst；官方 API 模型名称不等于官网模型标识。
+图片支持 `gpt-image-2`、`gpt-image-2.5`、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6`、`gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst`，并支持配置 `image_max_n`、逐模型 `gif_models`（GIF / 静态 SVG）与 `png`/`jpg`/`jpeg`/`webp` 输出格式转换。2.5 和 2.6 系列通过 ChatGPT 官网 `auto` 路由兼容生成与编辑，实际引擎、能力和权限由官网与账号决定，不能仅凭兼容标识强制指定 Flare 或 Sunburst；官方 API 模型名称不等于官网模型标识。
 
 ## 关键配置
 

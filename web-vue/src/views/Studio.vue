@@ -116,6 +116,8 @@
             :image-model-options="imageModelOptions"
             :image-high-resolution-enabled="imageHighResolutionEnabled"
             :image-model-note="modelFormRuntime.imageModelNote.value"
+            :image-gif-enabled="imageGifEnabled"
+            :image-max-n="imageMaxN"
             :references="referenceRuntime.references.value"
             :is-sending="isSending"
             :is-streaming="isStreaming"
@@ -124,6 +126,9 @@
             @update:image-size="imageForm.size = $event"
             @update:image-quality="imageForm.quality = $event"
             @update:image-count="imageForm.n = $event"
+            @update:image-output-format="imageForm.outputFormat = $event"
+            @update:image-frame-count="imageForm.frameCount = $event"
+            @update:image-frame-duration-ms="imageForm.frameDurationMs = $event"
             @submit="sendMessage"
             @stop="stopStreaming"
             @cancel-edit="cancelMessageEdit"
@@ -327,6 +332,8 @@ const chatModel = modelFormRuntime.chatModel
 const chatReasoningEffort = modelFormRuntime.chatReasoningEffort
 const imageForm = modelFormRuntime.imageForm
 const imageHighResolutionEnabled = modelFormRuntime.imageHighResolutionEnabled
+const imageGifEnabled = modelFormRuntime.imageGifEnabled
+const imageMaxN = modelFormRuntime.imageMaxN
 
 const conversations = ref<StudioConversation[]>([])
 const activeConversationId = ref('')
@@ -764,7 +771,9 @@ function applyPromptTemplate(prompt: PromptLibraryItem) {
   if (composeMode.value === 'image') {
     if (prompt.image_model) imageForm.model = prompt.image_model
     if (prompt.image_size) imageForm.size = prompt.image_size
-    if (prompt.image_count && prompt.image_count > 0) imageForm.n = prompt.image_count
+    if (prompt.image_count && prompt.image_count > 0) {
+      imageForm.n = Math.min(imageMaxN.value, Math.trunc(prompt.image_count))
+    }
   }
   isPromptPickerOpen.value = false
 }

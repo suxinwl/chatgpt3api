@@ -24,9 +24,10 @@ second implementation of service state transitions.
 ### Model catalog and image compatibility
 
 `ModelCatalogService` uses explicit configured chat models first, then the
-ordered union of selectable Web accounts' `available_models` and
-`default_model_slug`, including `auto`. It falls back to `gpt-5.6` and `auto`
-when no account model metadata is available. The console and `/v1/models`
+ordered union of selectable Web/Codex accounts' `available_models` and
+`default_model_slug`, including `auto`. Its fallback includes the current
+`gpt-6`, `gpt-6.1-sol-wm`, `gpt-6-2`, and `gpt-6.2-sol-wm` identifiers before
+`gpt-5.6` and `auto`. The console and `/v1/models`
 consume the same projection. Listing models performs no upstream requests.
 
 `OpenAIBackendAPI.get_user_info` discovers models during account synchronization,
@@ -39,10 +40,22 @@ legacy selection remains available when no candidate advertises it.
 
 `utils.helper.WEB_IMAGE_MODELS` owns the built-in Web image identifiers:
 `gpt-image-2`, `gpt-image-2.5`, `gpt-image-2.5-flare`,
-`gpt-image-2.5-sunburst`, `gpt-image-2.6-flare`, and
+`gpt-image-2.5-sunburst`, `gpt-image-2.6`, `gpt-image-2.6-flare`, and
 `gpt-image-2.6-sunburst`. Model validation and `ModelCatalogService` consume this
 list; Studio consumes the backend catalog. Explicit catalog configuration still
 takes precedence over the built-in list. No `exact` aliases are added.
+
+The persisted `gif_models` setting controls GIF and SVG eligibility per image
+model. It defaults to the three 2.6 aliases and is projected through
+`/api/settings`. Image requests carry optional `output_format`, `frame_count`,
+and `frame_duration_ms` values through the shared image execution request.
+`output_format` accepts `gif`, `png`, `jpg`/`jpeg`, `webp`, and `svg`. GIF bytes
+bypass raster upscaling/re-encoding and are stored with `.gif` and `image/gif`;
+SVG generation uses the text account pool for generation requests only, and
+reference images and streaming are rejected. The SVG result is validated as
+bounded static XML and stored with its original bytes, `.svg`, and
+`image/svg+xml`. Other explicit formats are converted locally before storage.
+`image_max_n` configures the image count limit (default `4`, minimum `1`).
 
 The 2.5 and 2.6 identifiers use the existing `auto` upstream Web model slug. They are
 compatibility names and do not force a particular official API image engine or
@@ -59,6 +72,27 @@ and TLS policy. Explicit direct routing disables environment proxies; selected
 proxy routing is not bypassed by `NO_PROXY`. The transport bounds the entire
 transfer, and the existing SSE parser, JSON results, structured upstream errors,
 and response/session cleanup remain in the same backend Module.
+
+### Upstream Account memory
+
+`POST /api/accounts/memory` starts an administrator-only `enable`, `disable`,
+`refresh`, or `clear` operation using existing selection and progress interfaces.
+The `memory_state` filter is shared by listing, pagination, selection preview and
+filtered batch/export membership. Empty selections are rejected and target IDs
+are fixed before the background worker starts.
+
+`AccountService.manage_account_memory` owns credentials, shared processing
+capacity, per-account mutation and stored snapshots. `OpenAIBackendAPI` owns
+the upstream `m3m` and saved-memory clearing protocols and verification.
+`account_view` independently projects the switch snapshot, clear record and
+allowed actions; `account_operation_events` distinguishes confirmed,
+pending verification and failed results. Metadata remains in the Account
+Repository without storing memory contents; progress retains the existing
+process-memory lifecycle. Account-local mutual exclusion applies within one
+process, while credential and operation compare-and-swap guards reject stale
+metadata writes. It does not serialize upstream calls across processes.
+See [critical-flows.md](critical-flows.md#upstream-account-memory-maintenance)
+for verification and protocol evidence.
 
 ## Domain and persistence ownership
 
@@ -104,7 +138,8 @@ flowchart LR
 
 | Module | Role | Boundary |
 | --- | --- | --- |
-| `services/application_database.py` | Resolves SQLite/PostgreSQL and owns shared SQLAlchemy engines | Infrastructure only; it does not merge repositories |
+| `services/application_database.py` | Resolves SQLite/PostgreSQL, owns shared SQLAlchemy engines, and serializes schema initialization | Infrastructure only; it does not merge repositories |
+| `services/application_schema_migrations.py` | Applies versioned schema upgrades within the initialization transaction | Does not import data from other stores; see [storage architecture](../storage-architecture.md) |
 | `services/storage/factory.py` | Constructs the Account Repository adapter | It is not a global storage switch |
 | `services/storage/file_lock.py` | Coordinates file-backed mutations | Used only by file-backed owners |
 | `services/bounded_task_runner.py` and account-processing modules | Bound process work | Their capacity is not image-generation concurrency |

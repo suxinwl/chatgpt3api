@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v3.2.4-111827" alt="Version v3.2.4" />
+  <img src="https://img.shields.io/badge/version-v3.2.11-111827" alt="Version v3.2.11" />
   <img src="https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white" alt="Python 3.13" />
   <img src="https://img.shields.io/badge/Vue-3-4FC08D?logo=vue.js&logoColor=white" alt="Vue 3" />
   <img src="https://img.shields.io/badge/PostgreSQL-18-4169E1?logo=postgresql&logoColor=white" alt="PostgreSQL 18" />
@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/suxinwl/chatgpt3api/releases/tag/v3.2.4">v3.2.4 Release</a>
+  <a href="https://github.com/suxinwl/chatgpt3api/releases/tag/v3.2.11">v3.2.11 Release</a>
   · <a href="./CHANGELOG.md">Changelog</a>
   · <a href="./docs/README.md">Documentation</a>
 </p>
@@ -47,10 +47,10 @@ curl -fsSL https://raw.githubusercontent.com/suxinwl/chatgpt3api/main/deploy/ins
 
 The installer lets you choose SQLite, a local PostgreSQL 18 container, or an existing PostgreSQL URL. SQLite requires no additional service. Local PostgreSQL is started and persisted automatically through Compose.
 
-To install the fixed `v3.2.4` release:
+To install the fixed `v3.2.11` release:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/suxinwl/chatgpt3api/v3.2.4/deploy/install.sh | sudo bash -s -- --branch v3.2.4
+curl -fsSL https://raw.githubusercontent.com/suxinwl/chatgpt3api/v3.2.11/deploy/install.sh | sudo bash -s -- --branch v3.2.11
 ```
 
 ### Docker Compose
@@ -182,9 +182,9 @@ curl http://localhost:3000/v1/images/generations \
 
 Available models depend on the upstream accounts and the current `/v1/models` response.
 
-Adding or synchronizing a Web account discovers the exact ChatGPT chat model identifiers. If discovery is unavailable, its default model is used; `gpt-5.6` and `auto` remain the fallback when neither is available. Explicit catalog configuration takes precedence.
+Adding or synchronizing a Web or Codex account discovers the exact ChatGPT chat model identifiers. The built-in compatibility catalog includes `gpt-6`, `gpt-6.1-sol-wm`, `gpt-6-2`, and `gpt-6.2-sol-wm`; if discovery is unavailable, these are tried before the `gpt-5.6` and `auto` fallbacks. Explicit catalog configuration takes precedence.
 
-Images support `gpt-image-2`, `gpt-image-2.5`, `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.6-flare`, and `gpt-image-2.6-sunburst`. The 2.5 and 2.6 identifiers use the ChatGPT Web `auto` route for generation and editing. The actual engine, capabilities, and entitlements depend on ChatGPT and the account; a compatibility identifier alone cannot force Flare or Sunburst. Official API model names are not interchangeable with Web model identifiers.
+Images support `gpt-image-2`, `gpt-image-2.5`, `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.6`, `gpt-image-2.6-flare`, and `gpt-image-2.6-sunburst`, together with configurable `image_max_n`, per-model `gif_models` (GIF / static SVG), and `png`/`jpg`/`jpeg`/`webp` output format conversion. The 2.5 and 2.6 identifiers use the ChatGPT Web `auto` route for generation and editing. The actual engine, capabilities, and entitlements depend on ChatGPT and the account; a compatibility identifier alone cannot force Flare or Sunburst. Official API model names are not interchangeable with Web model identifiers.
 
 ## Configuration
 

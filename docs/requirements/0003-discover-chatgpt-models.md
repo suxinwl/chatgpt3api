@@ -1,4 +1,4 @@
-# 0001: Discover current ChatGPT models
+# 0003: Discover current ChatGPT models
 
 Status: pending-verification
 

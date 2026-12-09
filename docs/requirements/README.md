@@ -31,7 +31,9 @@ requirements may move to `archive/` after links and this index are updated.
 
 | Requirement | Status |
 | --- | --- |
-| [0001: Discover current ChatGPT models](0001-discover-chatgpt-models.md) | pending-verification |
+| [0001: GIF/SVG output and gpt-image-2.6 model registration](0001-image-gif-output.md) | implementing |
+| [0002: Upstream Account memory controls](0002-account-memory-controls.md) | pending-verification |
+| [0003: Discover current ChatGPT models](0003-discover-chatgpt-models.md) | pending-verification |
 
 PRDs are planning evidence, never proof that the product already behaves as
 described.
