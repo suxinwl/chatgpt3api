@@ -47,6 +47,9 @@ export interface Account {
   refresh_token_status: AccountRefreshTokenStatus
   refresh_token_label: string
   refresh_token_tone: AccountPresentationTone
+  has_login_credentials?: boolean
+  has_totp_secret?: boolean
+  oauth_client_type?: 'platform' | 'codex' | 'unknown'
   can_refresh_access_token: boolean
   credential_availability: AccountCredentialAvailability
   credential_availability_label: string
@@ -231,6 +234,7 @@ export interface AccountOperationProgress {
   total: number
   processed: number
   done: boolean
+  cancelled?: boolean
   error?: string | null
   status_label?: string
   tone?: AccountOperationTone
@@ -242,10 +246,12 @@ export interface AccountOperationProgress {
     | 'save_accounts'
     | 'publish_results'
     | 'sync_accounts'
+    | 'cancelling'
     | 'completed'
   stage_label?: string
   import_result?: {
     added: number
+    reused?: number
     skipped: number
     synced: number
     failed: number
@@ -255,6 +261,7 @@ export interface AccountOperationProgress {
   events?: AccountOperationEvent[]
   result?: {
     added?: number
+    reused?: number
     synced?: number
     refreshed?: number
     confirmed?: number
@@ -262,6 +269,7 @@ export interface AccountOperationProgress {
     skipped?: number
     updated?: number
     removed?: number
+    cancelled?: boolean
     updated_ids?: string[]
     removed_ids?: string[]
     errors?: AccountMutationError[]
@@ -475,6 +483,42 @@ export function accountOperationPollDelayMs(elapsedMs: number) {
   return 2_000
 }
 
+async function pollOperationById(
+  progressId: string,
+  onProgress?: (progress: AccountOperationProgress) => void,
+  options?: {
+    targetCount?: number
+  },
+) {
+  const cleanId = cleanString(progressId)
+  if (!cleanId) return { status: 'ok', progress: null as AccountOperationProgress | null }
+  const targetCount = Math.max(0, Number(options?.targetCount || 0))
+  const startedAt = Date.now()
+  const deadline = startedAt + (
+    targetCount > 100 ? 12 * 60 * 60 * 1000 : Math.max(180_000, targetCount * 30_000)
+  )
+  while (Date.now() < deadline) {
+    const rawProgress = await apiClient.get<never, AccountOperationProgress>(
+      `/api/accounts/operations/${encodeURIComponent(cleanId)}`,
+    )
+    const progress = {
+      ...rawProgress,
+      ...accountOperationPresentation(rawProgress),
+    }
+    onProgress?.(progress)
+    if (progress.done || progress.error) {
+      if (progress.error) throw new Error(progress.error)
+      return { status: 'ok', progress }
+    }
+    await new Promise((resolve) => window.setTimeout(
+      resolve,
+      accountOperationPollDelayMs(Date.now() - startedAt),
+    ))
+  }
+
+  throw new Error('账号操作超时，请稍后重新打开列表查看结果')
+}
+
 async function pollAccountOperation(
   endpoint:
     | '/api/accounts/sync'
@@ -505,31 +549,7 @@ async function pollAccountOperation(
     : await apiClient.post<typeof payload, AccountMutationResponse>(endpoint, payload)
   const progressId = cleanString(start.progress_id)
   if (!progressId) return { status: 'ok', progress: null as AccountOperationProgress | null }
-
-  const startedAt = Date.now()
-  const deadline = startedAt + (
-    targetCount > 100 ? 12 * 60 * 60 * 1000 : Math.max(90_000, targetCount * 15_000)
-  )
-  while (Date.now() < deadline) {
-    const rawProgress = await apiClient.get<never, AccountOperationProgress>(
-      `/api/accounts/operations/${encodeURIComponent(progressId)}`,
-    )
-    const progress = {
-      ...rawProgress,
-      ...accountOperationPresentation(rawProgress),
-    }
-    onProgress?.(progress)
-    if (progress.done || progress.error) {
-      if (progress.error) throw new Error(progress.error)
-      return { status: 'ok', progress }
-    }
-    await new Promise((resolve) => window.setTimeout(
-      resolve,
-      accountOperationPollDelayMs(Date.now() - startedAt),
-    ))
-  }
-
-  throw new Error('账号操作超时，请稍后重新打开列表查看结果')
+  return pollOperationById(progressId, onProgress, { targetCount })
 }
 
 async function updateStatusBatch(
@@ -834,6 +854,14 @@ export const accountsApi = {
     targetCount,
     extraPayload: { action },
   }),
+
+  pollOperationById,
+
+  cancelOperation: (progressId: string) =>
+    apiClient.post<Record<string, never>, { status: string; progress_id: string; cancel_requested: boolean }>(
+      `/api/accounts/operations/${encodeURIComponent(cleanString(progressId))}/cancel`,
+      {},
+    ),
 
   previewSelection: (selection: AccountSelectionScope) =>
     apiClient.post<

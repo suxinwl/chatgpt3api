@@ -11,8 +11,8 @@ A ChatGPT credential that can be selected to execute an upstream request.
 _Avoid_: User, user key, login account
 
 **Upstream Credentials**:
-The Access Token required by an Upstream Account plus its optional Refresh Token and ID Token. The backend projects Access Token state as `valid`, `expiring`, or `invalid`, and Refresh Token state as `valid`, `missing`, or `invalid`; only a confirmed terminal refresh failure makes a present Refresh Token invalid.
-_Avoid_: User Key, frontend-derived token state, login retention setting
+The Access Token required by an Upstream Account plus its optional Refresh Token, ID Token, OAuth client identity (`oauth_client_id` for Platform or Codex OAuth), and optional persisted Login Credentials (`password` and Base32 `totp_secret`) used solely for headless re-login recovery when a Refresh Token is missing or terminally invalid. The backend projects Access Token state as `valid`, `expiring`, or `invalid`, and Refresh Token state as `valid`, `missing`, or `invalid`; only a confirmed terminal refresh failure makes a present Refresh Token invalid. Transient mailbox links (`mail_url`) in batch import text are never fetched or stored, and Login Credentials are never exposed in list/detail responses, diagnostics, events, or non-backup exports.
+_Avoid_: User Key, frontend-derived token state, login retention setting, storing mailbox URLs
 
 **Account Pool**:
 The set of upstream accounts eligible for selection under the current model, status, quota, and policy filters.

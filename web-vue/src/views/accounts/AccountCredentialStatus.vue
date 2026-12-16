@@ -74,6 +74,24 @@
                 <dt class="shrink-0 text-muted-foreground">失败原因</dt>
                 <dd class="break-words text-right text-foreground">{{ item.last_token_refresh_error }}</dd>
               </div>
+              <div v-if="oauthClientLabel" class="flex items-start justify-between gap-4">
+                <dt class="text-muted-foreground">OAuth 客户端</dt>
+                <dd class="text-right text-foreground">{{ oauthClientLabel }}</dd>
+              </div>
+            </dl>
+          </section>
+
+          <section v-if="item.has_login_credentials" class="border-t border-border/70 pt-2.5">
+            <div class="mb-1.5 flex items-center justify-between gap-3">
+              <div class="ui-status-title">自动重登凭据</div>
+            </div>
+            <dl class="space-y-1">
+              <div class="flex items-start justify-between gap-4">
+                <dt class="text-muted-foreground">登录凭据</dt>
+                <dd class="text-right font-medium text-foreground">
+                  {{ item.has_totp_secret ? '已保存（含 2FA）' : '已保存（无 2FA）' }}
+                </dd>
+              </div>
             </dl>
           </section>
         </div>
@@ -108,4 +126,9 @@ const accessExpiresAt = computed(() => formatAccountDate(props.item.access_token
 const lastTokenRefreshAt = computed(() => formatAccountDate(props.item.last_token_refresh_at))
 const refreshTokenInvalidAt = computed(() => formatAccountDate(props.item.refresh_token_invalid_at))
 const lastTokenRefreshErrorAt = computed(() => formatAccountDate(props.item.last_token_refresh_error_at))
+const oauthClientLabel = computed(() => {
+  if (props.item.oauth_client_type === 'codex') return 'Codex OAuth'
+  if (props.item.oauth_client_type === 'platform') return 'Platform OAuth'
+  return ''
+})
 </script>

@@ -23,6 +23,16 @@ from contracts.auth import (
     UserKeyUpdateResult,
 )
 from contracts.account_test import AccountTestRequest, AccountTestResult
+from contracts.account_import import (
+    CredentialImportPreviewRequest,
+    CredentialImportPreviewResponse,
+    CredentialImportStartRequest,
+    CredentialImportStartResponse,
+    OAuthLoginFinishRequest,
+    OAuthLoginSessionStatusResponse,
+    OAuthLoginStartRequest,
+    OAuthLoginStartResponse,
+)
 from services.auth_service import auth_service
 
 from api.support import (
@@ -42,6 +52,8 @@ from services.account_service import account_service
 from services.account_view import account_detail, account_memory_state, account_row, account_status_category
 from services.config import config
 from services.cpa_service import cpa_config, cpa_import_service, list_remote_files
+from services.credential_batch_import_service import credential_batch_import_service
+from services.credential_import_parser import CredentialParseLimitError
 from services.log_service import LoggedCall
 from services.oauth_login_service import OAuthLoginError, oauth_login_service
 from services.proxy_management_service import project_proxy_assignment, proxy_management_service
@@ -200,18 +212,6 @@ class Sub2APIImportRequest(BaseModel):
     account_ids: list[str] = Field(default_factory=list)
     group_bindings: list[Sub2APIImportGroupBinding] = Field(default_factory=list)
     create_account_groups: bool = True
-    target_group_id: str | None = None
-
-
-class OAuthLoginStartRequest(BaseModel):
-    """起始 OAuth 桥。email_hint 可选，仅用于让 OpenAI 登录页预填邮箱。"""
-    email_hint: str = ""
-
-
-class OAuthLoginFinishRequest(BaseModel):
-    """提交 callback。callback 既可以是完整 URL 也可以只填 code。"""
-    session_id: str = ""
-    callback: str = ""
     target_group_id: str | None = None
 
 
@@ -526,7 +526,7 @@ def _refresh_error_context() -> tuple[dict[str, str], list[str], list[str]]:
         account_id = _clean_text(account.get("management_id"))
         if token and account_id:
             targets.append((token, account_id))
-        for key in ("access_token", "refresh_token", "id_token"):
+        for key in ("access_token", "refresh_token", "id_token", "password", "totp_secret"):
             value = _clean_text(account.get(key))
             if value:
                 sensitive_values.append(value)
@@ -550,7 +550,7 @@ def _selected_refresh_context(
     proxy_values: list[str] = []
     for token, _account_id in targets:
         account = account_service.get_account(token) or {}
-        for key in ("refresh_token", "id_token"):
+        for key in ("refresh_token", "id_token", "password", "totp_secret"):
             value = _clean_text(account.get(key))
             if value:
                 sensitive_values.append(value)
@@ -905,7 +905,7 @@ def _account_operation_progress_for_api(
             result_counts["synced"] = synced
     elif "refreshed" in result:
         result_counts["refreshed"] = max(0, int(result.get("refreshed") or 0))
-    for key in ("updated", "removed", "added", "confirmed", "pending"):
+    for key in ("updated", "removed", "added", "reused", "confirmed", "pending"):
         if key in result:
             result_counts[key] = max(0, int(result.get(key) or 0))
     payload["result"] = _account_mutation_payload(
@@ -920,6 +920,9 @@ def _account_operation_progress_for_api(
         ),
         events=normalize_account_operation_events(result.get("events")),
     )
+    if result.get("cancelled"):
+        payload["cancelled"] = True
+        payload["result"]["cancelled"] = True
     payload.update(project_account_operation_presentation(
         payload,
         legacy_sync_alias=legacy_sync_alias,
@@ -1933,6 +1936,64 @@ def create_router() -> APIRouter:
         require_admin(authorization)
         return await get_account_operation_progress(progress_id)
 
+    @router.post("/api/accounts/operations/{progress_id}/cancel")
+    async def cancel_account_operation(
+        progress_id: str,
+        authorization: str | None = Header(default=None),
+    ):
+        require_admin(authorization)
+        if credential_batch_import_service.cancel(progress_id):
+            return {"status": "ok", "progress_id": progress_id, "cancel_requested": True}
+        progress = account_service.get_refresh_progress(progress_id)
+        if progress is None:
+            raise HTTPException(status_code=404, detail={"error": "progress not found"})
+        return {"status": "ok", "progress_id": progress_id, "cancel_requested": False}
+
+    @router.post(
+        "/api/accounts/credential-import/preview",
+        response_model=CredentialImportPreviewResponse,
+    )
+    async def preview_credential_batch_import(
+        body: CredentialImportPreviewRequest,
+        authorization: str | None = Header(default=None),
+    ):
+        require_admin(authorization)
+        try:
+            return await run_in_threadpool(credential_batch_import_service.preview, body.text)
+        except CredentialParseLimitError as exc:
+            raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+
+    @router.post(
+        "/api/accounts/credential-import/start",
+        response_model=CredentialImportStartResponse,
+    )
+    async def start_credential_batch_import(
+        body: CredentialImportStartRequest,
+        authorization: str | None = Header(default=None),
+    ):
+        require_admin(authorization)
+        target_group_id = _target_account_group_id(body.target_group_id)
+        try:
+            prepared, response = await run_in_threadpool(
+                credential_batch_import_service.prepare,
+                text=body.text,
+                skip_invalid=body.skip_invalid,
+                proxy=body.proxy,
+                bind_proxy_to_accounts=body.bind_proxy_to_accounts,
+                target_group_id=target_group_id,
+            )
+        except (CredentialParseLimitError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+
+        async def _run_batch() -> None:
+            try:
+                await run_in_threadpool(credential_batch_import_service.execute, prepared)
+            except Exception:
+                return
+
+        _schedule_account_operation(_run_batch())
+        return response
+
     @router.get("/api/accounts/refresh/progress/{progress_id}")
     async def get_legacy_account_refresh_progress(
         progress_id: str,
@@ -2247,61 +2308,92 @@ def create_router() -> APIRouter:
                 include_items=False,
             ),
         }
-    @router.post("/api/accounts/oauth/start")
+    @router.post("/api/accounts/oauth/start", response_model=OAuthLoginStartResponse)
     async def start_oauth_login(
             body: OAuthLoginStartRequest,
             authorization: str | None = Header(default=None),
     ):
-        """登记一次 PKCE 会话，返回可让用户浏览器打开的 authorize URL。"""
+        """登记一次 PKCE 会话，返回授权 URL 与本机回调监听状态。"""
         require_admin(authorization)
+        target_group_id = _target_account_group_id(body.target_group_id)
         try:
-            return await run_in_threadpool(oauth_login_service.start, body.email_hint)
+            return await run_in_threadpool(
+                oauth_login_service.start,
+                body.email_hint,
+                mode=body.mode,
+                proxy=body.proxy,
+                bind_proxy_to_account=body.bind_proxy_to_account,
+                target_group_id=target_group_id,
+            )
         except OAuthLoginError as exc:
             raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+
+    @router.get(
+        "/api/accounts/oauth/sessions/{session_id}",
+        response_model=OAuthLoginSessionStatusResponse,
+    )
+    async def get_oauth_login_session(
+        session_id: str,
+        authorization: str | None = Header(default=None),
+    ):
+        """查询网页 OAuth 授权会话状态（用于本机自动回调轮询）。"""
+        require_admin(authorization)
+        status = await run_in_threadpool(oauth_login_service.get_session_status, session_id)
+        if status is None:
+            raise HTTPException(status_code=404, detail={"error": "OAuth 会话不存在或已过期"})
+        return status
+
+    @router.post(
+        "/api/accounts/oauth/sessions/{session_id}/cancel",
+        response_model=OAuthLoginSessionStatusResponse,
+    )
+    async def cancel_oauth_login_session(
+        session_id: str,
+        authorization: str | None = Header(default=None),
+    ):
+        """取消正在等待的网页 OAuth 授权会话并关闭本机监听。"""
+        require_admin(authorization)
+        status = await run_in_threadpool(oauth_login_service.cancel, session_id)
+        if status is None:
+            raise HTTPException(status_code=404, detail={"error": "OAuth 会话不存在或已过期"})
+        return status
 
     @router.post("/api/accounts/oauth/finish")
     async def finish_oauth_login(
             body: OAuthLoginFinishRequest,
             authorization: str | None = Header(default=None),
     ):
-        """收用户从浏览器抓回的 callback URL / code，换出 token 三件套并落盘。"""
+        """提交手动复制的 callback URL / code，换取令牌、入池并同步生图额度。"""
         require_admin(authorization)
-        print(
-            "[oauth-login] finish called: "
-            f"session_present={bool(body.session_id)}, "
-            f"callback_present={bool(body.callback)}, "
-            f"callback_length={len(body.callback or '')}",
-            flush=True,
-        )
+        target_group_id = _target_account_group_id(body.target_group_id)
         try:
-            tokens = await run_in_threadpool(oauth_login_service.finish, body.session_id, body.callback)
+            snapshot = await run_in_threadpool(
+                oauth_login_service.complete_session_and_persist,
+                body.session_id,
+                body.callback,
+                target_group_id=target_group_id,
+                proxy=body.proxy,
+                bind_proxy_to_account=body.bind_proxy_to_account,
+                from_loopback=False,
+            )
         except OAuthLoginError as exc:
-            print(f"[oauth-login] finish rejected: {type(exc).__name__}", flush=True)
             raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
 
-        payload = {
-            "access_token": tokens["access_token"],
-            "refresh_token": tokens["refresh_token"],
-            "id_token": tokens["id_token"],
-            "source_type": "web",
-        }
-        target_group_id = _target_account_group_id(body.target_group_id)
-        if target_group_id is not None:
-            payload["group_id"] = target_group_id
-        add_result = await run_in_threadpool(
-            account_service.add_account_items,
-            [payload],
-            False,
-        )
-        account = account_service.get_account(tokens["access_token"])
-        account_id = _clean_text((account or {}).get("management_id"))
+        account_id = _clean_text(snapshot.get("account_id"))
         if not account_id:
             raise HTTPException(status_code=500, detail={"error": "created account could not be resolved"})
+        errors = (
+            [{"id": account_id, "code": "oauth_sync_failed", "message": snapshot["error"]}]
+            if _clean_text(snapshot.get("error"))
+            else []
+        )
         return _account_mutation_payload(
-            added=max(0, int(add_result.get("added") or 0)),
-            skipped=max(0, int(add_result.get("skipped") or 0)),
-            synced=0,
+            added=max(0, int(snapshot.get("added") or 0)),
+            skipped=max(0, int(snapshot.get("skipped") or 0)),
+            synced=max(0, int(snapshot.get("synced") or 0)),
             updated_ids=[account_id],
+            errors=errors,
+            events=snapshot.get("events") or [],
         )
 
     @router.get("/api/cpa/pools")

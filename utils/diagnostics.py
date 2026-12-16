@@ -43,6 +43,15 @@ _DIAGNOSTIC_SECRET_KEYS = {
     "password",
     "proxy_password",
     "proxypassword",
+    "totp",
+    "totp_secret",
+    "totpsecret",
+    "otp_secret",
+    "otpsecret",
+    "mfa_secret",
+    "mfasecret",
+    "code_verifier",
+    "codeverifier",
 }
 
 _DIAGNOSTIC_PROXY_KEYS = {
@@ -115,13 +124,13 @@ def sanitize_diagnostic_text(
     )
     text = re.sub(
         r"(?i)([?&](?:(?:proxy[_-]?)?(?:user(?:name)?|pass(?:word)?)|"
-        r"access_token|refresh_token|id_token)=)[^&#\s]+",
+        r"access_token|refresh_token|id_token|totp_secret|code_verifier)=)[^&#\s]+",
         r"\1***",
         text,
     )
     text = re.sub(
         r"(?i)((?<![a-z0-9_])[\"']?(?:access[_-]?token|refresh[_-]?token|"
-        r"id[_-]?token|password)"
+        r"id[_-]?token|password|totp[_-]?secret|mfa[_-]?secret|code[_-]?verifier)"
         r"[\"']?\s*[:=]\s*[\"']?)[^\s,;\"'&}]+",
         r"\1[credential]",
         text,

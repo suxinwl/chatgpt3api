@@ -3,7 +3,11 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from services.account_credentials import project_upstream_credential_availability
+from services.account_credentials import (
+    decode_access_token_payload,
+    project_upstream_credential_availability,
+)
+from services.openai_oauth import oauth_client_type
 from services.proxy_management_service import project_proxy_assignment
 from utils.diagnostics import sanitize_diagnostic_text
 
@@ -92,11 +96,18 @@ def _timestamp_seconds(value: object) -> int | None:
 def _credential_lifecycle(account: dict[str, Any]) -> dict[str, Any]:
     access_token = _text(account.get("access_token"))
     remotely_invalid = _text(account.get("last_remote_check_result")).lower() == "invalid"
+    has_login_credentials = bool(_text(account.get("email")) and str(account.get("password") or ""))
+    has_totp_secret = bool(_text(account.get("totp_secret")))
+    raw_client_id = _text(account.get("oauth_client_id"))
+    if not raw_client_id and access_token:
+        raw_client_id = _text(decode_access_token_payload(access_token).get("client_id"))
+    client_type = oauth_client_type(raw_client_id)
     availability = project_upstream_credential_availability(
         access_token,
         _text(account.get("refresh_token")),
         access_confirmed_invalid=remotely_invalid,
         refresh_confirmed_invalid=bool(account.get("refresh_token_invalid_at")),
+        has_login_credentials=has_login_credentials,
     )
     access = availability.access
     refresh_status = availability.refresh_status
@@ -112,7 +123,10 @@ def _credential_lifecycle(account: dict[str, Any]) -> dict[str, Any]:
         "refresh_token_status": refresh_status,
         "refresh_token_label": refresh_label,
         "refresh_token_tone": refresh_tone,
-        "can_refresh_access_token": refresh_status == "valid",
+        "has_login_credentials": has_login_credentials,
+        "has_totp_secret": has_totp_secret,
+        "oauth_client_type": client_type,
+        "can_refresh_access_token": refresh_status == "valid" or has_login_credentials,
         "credential_availability": availability.status,
         "credential_availability_label": availability_label,
         "credential_availability_tone": availability_tone,
@@ -132,6 +146,8 @@ def _diagnostic(value: object, account: dict[str, Any], limit: int = 500) -> str
             account.get("access_token"),
             account.get("refresh_token"),
             account.get("id_token"),
+            account.get("password"),
+            account.get("totp_secret"),
         ),
         proxy_values=(account.get("proxy"),),
         limit=limit,
@@ -186,7 +202,7 @@ def _status(
     elif backend_category == "abnormal":
         reason_code, reason = "auth_invalid", "远程确认账号登录态已失效"
     elif category == "abnormal":
-        reason_code, reason = "credentials_unavailable", "AT 已失效，且没有可用 RT，账号无法参与调度"
+        reason_code, reason = "credentials_unavailable", "AT 已失效，且没有可用 RT 或登录凭据，账号无法参与调度"
     elif backend_category == "limited":
         reason_code, reason = "image_quota_exhausted", "远程确认图片额度已用完"
     elif remote_result == "pending":
@@ -194,7 +210,10 @@ def _status(
     elif remote_result == "error" or raw_error:
         reason_code, reason = "remote_check_failed", "最近一次账号检测失败，尚未确认账号失效"
     elif credential_lifecycle["credential_availability"] == "recoverable":
-        reason_code, reason = "access_token_refresh_required", "AT 已失效，将使用 RT 自动刷新"
+        if credential_lifecycle["refresh_token_status"] == "valid":
+            reason_code, reason = "access_token_refresh_required", "AT 已失效，将使用 RT 自动刷新"
+        else:
+            reason_code, reason = "relogin_required", "AT 已失效，将使用已保存凭据自动重登"
     else:
         reason_code, reason = "", "账号已启用，当前凭据可调用"
 

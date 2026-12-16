@@ -43,6 +43,37 @@ sequenceDiagram
 sources finish through `RemoteAccountImportJob.finish`; source adapters do not
 implement a second save lifecycle. The UI owns polling and presentation only.
 
+## Credential batch import and dual-mode Web OAuth
+
+1. **Credential batch import**: `AccountCredentialBatchImportPanel.vue` loads a
+   `.txt` file or pasted lines into an in-memory textarea and calls
+   `POST /api/accounts/credential-import/preview`. `credential_import_parser`
+   splits on `----` / `---`, validates the five supported line shapes (including
+   ignoring 4th/5th-column mailbox links), and returns masked rows and line
+   errors without echoing secrets. Submitting calls
+   `POST /api/accounts/credential-import/start`; `CredentialBatchImportService`
+   validates the `Proxy Reference` and target Account Group, runs concurrent
+   workers bounded by `Account Processing Concurrency`, probes unexpired 4th-field
+   JWTs for reuse before falling back to in-process `headless_auth_service`
+   (Sentinel PoW + Platform HTTP OAuth + RFC 6238 TOTP), upserts each account
+   by email into `AccountService` (persisting `password`, `totp_secret`, and
+   `oauth_client_id` per ADR 0005), and immediately synchronizes plan and image
+   quota. `POST /api/accounts/operations/{progress_id}/cancel` signals the job's
+   cancellation event cleanly.
+2. **Dual-mode Web OAuth**: `POST /api/accounts/oauth/start` creates a PKCE
+   session in either `codex` mode (`app_EMoamEEZ73f0CkXaXp7hrann`, attempting an
+   ephemeral `127.0.0.1:1455` loopback listener with graceful manual fallback)
+   or `platform` mode (`app_2SKx67EdpoN0G6j64rFvigXD`). Completion via either
+   loopback callback or `POST /api/accounts/oauth/finish` claims the session
+   atomically, exchanges the authorization code through the selected
+   `Proxy Reference`, upserts the account with `oauth_client_id`, and
+   immediately synchronizes plan and image quota.
+3. **Auto-renewal & re-login recovery**: `AccountService` renews Refresh Tokens
+   using the account's persisted `oauth_client_id` (Codex JSON or Platform form).
+   When a Refresh Token is missing or fails terminally, accounts with persisted
+   login credentials automatically fall back to `headless_auth_service` under
+   existing single-flight, backoff, and CAS credential rotation guards.
+
 ## Upstream Account memory maintenance
 
 The Accounts runtime sends an explicit or scoped selection and an enable,

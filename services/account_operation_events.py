@@ -105,8 +105,14 @@ def project_account_operation_presentation(
 
     if imported is not None:
         failed = _count(imported.get("failed"))
+        reused = _count(imported.get("reused"))
         summary_items = [
             _summary_item("added", "新增", _count(imported.get("added"))),
+            *(
+                [_summary_item("reused", "复用 Token", reused)]
+                if "reused" in imported and reused > 0
+                else []
+            ),
             _summary_item("skipped", "更新 / 跳过", _count(imported.get("skipped"))),
             _summary_item("synced", "同步", _count(imported.get("synced"))),
             _summary_item("failed", "失败", failed, tone="danger" if failed else ""),
@@ -120,6 +126,13 @@ def project_account_operation_presentation(
                 _summary_item("confirmed", "已确认", _count(result.get("confirmed"))),
                 _summary_item("pending", "待验证", pending, tone="warning" if pending else ""),
             ])
+        elif "added" in result and ("synced" in result or "reused" in result):
+            reused = _count(result.get("reused"))
+            summary_items.append(_summary_item("added", "新增", _count(result.get("added"))))
+            if reused > 0:
+                summary_items.append(_summary_item("reused", "复用 Token", reused))
+            if "synced" in result:
+                summary_items.append(_summary_item("synced", "同步", _count(result.get("synced"))))
         elif "synced" in result:
             summary_items.append(_summary_item("synced", "同步", _count(result.get("synced"))))
         elif "refreshed" in result:
@@ -134,9 +147,9 @@ def project_account_operation_presentation(
             summary_items.append(_summary_item("updated", "更新", _count(result.get("updated"))))
         summary_items.extend([
             _summary_item("failed", "失败", failed, tone="danger" if failed else ""),
-            _summary_item("skipped", "跳过", _count(result.get("skipped"))),
+            _summary_item("skipped", "更新 / 跳过" if "added" in result else "跳过", _count(result.get("skipped"))),
         ])
-        if "confirmed" not in result:
+        if "confirmed" not in result and not ("added" in result and ("synced" in result or "reused" in result)):
             summary_items.append(_summary_item(
                 "removed",
                 "移除",
@@ -159,12 +172,16 @@ def project_account_operation_presentation(
 
     has_error = bool(progress.get("error"))
     done = bool(progress.get("done"))
+    cancelled = bool(progress.get("cancelled") or (isinstance(result, dict) and result.get("cancelled")))
     if has_error:
         status_label = "失败"
         tone = "danger"
     elif not done:
         status_label = str(progress.get("stage_label") or "处理中").strip() or "处理中"
         tone = "info"
+    elif cancelled:
+        status_label = "已停止"
+        tone = "warning"
     elif failed or pending:
         status_label = "部分完成"
         tone = "warning"
@@ -184,7 +201,7 @@ def project_account_operation_presentation(
             for item in summary_items
             if _count(item.get("value")) > 0
         ]
-        prefix = "任务部分完成" if failed or pending else "任务完成"
+        prefix = "任务已停止" if cancelled else "任务部分完成" if failed or pending else "任务完成"
         message = f"{prefix} · {' · '.join(parts)}" if parts else prefix
 
     return {

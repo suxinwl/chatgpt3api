@@ -8,7 +8,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from threading import Condition, Lock, Thread
+from threading import Condition, Event, Lock, Thread
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -29,6 +29,13 @@ from services.account_operation_events import (
     normalize_account_operation_event,
 )
 from services.config import config
+from services.openai_oauth import (
+    codex_oauth_client_id,
+    codex_oauth_user_agent,
+    normalize_oauth_client_id,
+    normalize_totp_secret,
+    platform_oauth_client_id,
+)
 from services.image_failure import ImageFailure, classify_image_exception, image_failure
 from services.log_service import (
     LOG_TYPE_ACCOUNT,
@@ -122,7 +129,7 @@ class AccountService:
     # Operational totals only; resettable state such as invalid_count stays LWW.
     _ADDITIVE_ACCOUNT_COUNTER_FIELDS = frozenset({"success", "fail"})
     _OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token"
-    _OAUTH_CLIENT_ID = "app_2SKx67EdpoN0G6j64rFvigXD"
+    _OAUTH_CLIENT_ID = platform_oauth_client_id
     _OAUTH_USER_AGENT = (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -1101,10 +1108,27 @@ class AccountService:
         normalized["last_token_refresh_error"] = normalized.get("last_token_refresh_error") or None
         normalized["last_token_refresh_error_at"] = normalized.get("last_token_refresh_error_at") or None
         normalized["refresh_token_invalid_at"] = normalized.get("refresh_token_invalid_at") or None
+        raw_password = normalized.get("password")
+        if isinstance(raw_password, str) and raw_password:
+            normalized["password"] = raw_password
+        else:
+            normalized.pop("password", None)
+        raw_totp = normalize_totp_secret(normalized.get("totp_secret"))
+        if raw_totp:
+            normalized["totp_secret"] = raw_totp
+        else:
+            normalized.pop("totp_secret", None)
+        resolved_client_id = normalize_oauth_client_id(normalized.get("oauth_client_id"))
+        if resolved_client_id:
+            normalized["oauth_client_id"] = resolved_client_id
+        else:
+            normalized.pop("oauth_client_id", None)
         diagnostic_secrets = (
             normalized.get("access_token"),
             normalized.get("refresh_token"),
             normalized.get("id_token"),
+            normalized.get("password"),
+            normalized.get("totp_secret"),
         )
         diagnostic_proxies = (normalized.get("proxy"),)
         for key in (
@@ -1307,16 +1331,42 @@ class AccountService:
                 account.get("access_token"),
                 account.get("refresh_token"),
                 account.get("id_token"),
+                account.get("password"),
+                account.get("totp_secret"),
             ),
             proxy_values=(account.get("proxy"),),
             limit=2000,
         )
+
+    @staticmethod
+    def _has_login_credentials(account: dict | None) -> bool:
+        if not isinstance(account, dict):
+            return False
+        email = str(account.get("email") or "").strip()
+        password = str(account.get("password") or "")
+        return bool(email and password)
 
     def _recent_token_refresh_error(self, account: dict) -> bool:
         last_error_at = self._parse_time(account.get("last_token_refresh_error_at"))
         if last_error_at is None:
             return False
         return (datetime.now(timezone.utc) - last_error_at).total_seconds() < self._TOKEN_REFRESH_ERROR_BACKOFF_SECONDS
+
+    @classmethod
+    def refresh_client_for_token(cls, access_token: str) -> str:
+        """A claim selects a known OAuth client only. It never proves identity."""
+        client = cls._decode_jwt_payload(access_token).get("client_id")
+        return client if client in (cls._OAUTH_CLIENT_ID, codex_oauth_client_id) else ""
+
+    def verify_import_identity(self, access_token: str, account: dict) -> dict:
+        """Check the authorized session before storing it, independently of quota."""
+        from services.openai_backend_api import OpenAIBackendAPI
+        from services.proxy_service import proxy_settings
+
+        with account_processing_slot():
+            profile = proxy_settings.get_profile(account=account, upstream=True)
+            with OpenAIBackendAPI(access_token, proxy_profile=profile) as backend:
+                return backend._get_me()
 
     def _request_access_token_refresh(
         self,
@@ -1325,26 +1375,60 @@ class AccountService:
         *,
         image_scope: bool = False,
     ) -> dict[str, str]:
-        from curl_cffi import requests
+        from curl_cffi import CurlOpt, requests
         from services.proxy_service import proxy_settings
 
-        session = requests.Session(**proxy_settings.build_session_kwargs(account=account, impersonate="chrome110", verify=True))
+        # Persisted oauth_client_id takes precedence, then JWT client_id claim, then Platform default.
+        client_id = (
+            normalize_oauth_client_id((account or {}).get("oauth_client_id"))
+            or self.refresh_client_for_token(str((account or {}).get("access_token") or ""))
+            or self._OAUTH_CLIENT_ID
+        )
+        profile = proxy_settings.get_profile(account=account, upstream=True)
+        session = requests.Session(**proxy_settings.build_session_kwargs_from_profile(
+            profile,
+            impersonate="chrome110",
+            verify=not profile.skip_ssl_verify,
+            curl_options={
+                CurlOpt.PROXY: profile.proxy_url,
+                CurlOpt.NOPROXY: "",
+            },
+        ))
         try:
             with account_processing_slot():
-                response = session.post(
-                    self._OAUTH_TOKEN_URL,
-                    headers={
-                        "Accept": "application/json",
-                        "Content-Type": "application/x-www-form-urlencoded",
-                        "User-Agent": self._OAUTH_USER_AGENT,
-                    },
-                    data={
-                        "grant_type": "refresh_token",
-                        "refresh_token": refresh_token,
-                        "client_id": self._OAUTH_CLIENT_ID,
-                    },
-                    timeout=60,
-                )
+                if client_id == codex_oauth_client_id:
+                    response = session.post(
+                        self._OAUTH_TOKEN_URL,
+                        headers={
+                            "Accept": "application/json",
+                            "Content-Type": "application/json",
+                            "User-Agent": codex_oauth_user_agent,
+                        },
+                        json={
+                            "client_id": client_id,
+                            "grant_type": "refresh_token",
+                            "refresh_token": refresh_token,
+                            "refresh_reason": "scheduled",
+                        },
+                        timeout=60,
+                        allow_redirects=False,
+                    )
+                else:
+                    response = session.post(
+                        self._OAUTH_TOKEN_URL,
+                        headers={
+                            "Accept": "application/json",
+                            "Content-Type": "application/x-www-form-urlencoded",
+                            "User-Agent": self._OAUTH_USER_AGENT,
+                        },
+                        data={
+                            "grant_type": "refresh_token",
+                            "refresh_token": refresh_token,
+                            "client_id": client_id,
+                        },
+                        timeout=60,
+                        allow_redirects=False,
+                    )
             raw_text = self._safe_response_text(response)
             try:
                 data = response.json() if raw_text else {}
@@ -1364,9 +1448,34 @@ class AccountService:
                 "access_token": str(data.get("access_token") or "").strip(),
                 "refresh_token": str(data.get("refresh_token") or refresh_token).strip(),
                 "id_token": str(data.get("id_token") or "").strip(),
+                "oauth_client_id": client_id,
             }
         finally:
             session.close()
+
+    def _request_password_relogin(self, account: dict) -> dict[str, str]:
+        """Recover credentials via headless HTTP OAuth + TOTP when RT is missing/invalid."""
+        from services.headless_auth_service import login_with_password_and_totp
+
+        email = str(account.get("email") or "").strip().lower()
+        password = str(account.get("password") or "")
+        totp_secret = str(account.get("totp_secret") or "").strip()
+        if not email or not password:
+            raise OAuthRefreshError(0, "missing_login_credentials", "login credentials are missing")
+
+        with account_processing_slot():
+            auth_result = login_with_password_and_totp(
+                email,
+                password,
+                totp_secret,
+                account=account,
+            )
+        return {
+            "access_token": auth_result.access_token,
+            "refresh_token": auth_result.refresh_token,
+            "id_token": auth_result.id_token,
+            "oauth_client_id": auth_result.oauth_client_id,
+        }
 
     def _move_account_runtime_token_locked(
         self,
@@ -1484,12 +1593,17 @@ class AccountService:
                 next_item["refresh_token"] = str(token_data.get("refresh_token") or "").strip()
             if token_data.get("id_token"):
                 next_item["id_token"] = str(token_data.get("id_token") or "").strip()
+            refreshed_client_id = normalize_oauth_client_id(token_data.get("oauth_client_id"))
+            if refreshed_client_id:
+                next_item["oauth_client_id"] = refreshed_client_id
             self._scrub_diagnostic_secrets(
                 next_item,
                 [
                     current.get("access_token"),
                     current.get("refresh_token"),
                     current.get("id_token"),
+                    current.get("password"),
+                    current.get("totp_secret"),
                 ],
             )
             next_item["last_token_refresh_at"] = now
@@ -1571,39 +1685,89 @@ class AccountService:
         event: str,
         image_scope: bool,
     ) -> str:
-        try:
-            if image_scope:
-                token_data = self._request_access_token_refresh(
-                    refresh_token,
-                    account,
-                    image_scope=True,
+        has_login_creds = self._has_login_credentials(account)
+        use_rt = bool(refresh_token) and (
+            not account.get("refresh_token_invalid_at") or not has_login_creds
+        )
+        token_data: dict[str, str] | None = None
+        terminal_rt_exc: TerminalRefreshTokenError | None = None
+
+        if use_rt:
+            try:
+                if image_scope:
+                    token_data = self._request_access_token_refresh(
+                        refresh_token,
+                        account,
+                        image_scope=True,
+                    )
+                else:
+                    token_data = self._request_access_token_refresh(refresh_token, account)
+            except TerminalRefreshTokenError as exc:
+                terminal_rt_exc = exc
+                if not has_login_creds:
+                    exc.expected_access_token = active_token
+                    exc.expected_refresh_token = refresh_token
+                    exc.expected_last_token_refresh_at = str(
+                        account.get("last_token_refresh_at") or ""
+                    )
+                    current_token, current_refresh_token, current = self._credential_snapshot(active_token)
+                    if not current or (current_token, current_refresh_token) != (active_token, refresh_token):
+                        raise RefreshCredentialsChangedError() from exc
+                    raise
+            except Exception as exc:
+                recorded = self._record_token_refresh_error(
+                    active_token,
+                    event,
+                    str(exc or ""),
+                    expected_access_token=active_token,
+                    expected_refresh_token=refresh_token,
+                    expected_last_token_refresh_at=str(
+                        account.get("last_token_refresh_at") or ""
+                    ),
                 )
-            else:
-                token_data = self._request_access_token_refresh(refresh_token, account)
-        except TerminalRefreshTokenError as exc:
-            exc.expected_access_token = active_token
-            exc.expected_refresh_token = refresh_token
-            exc.expected_last_token_refresh_at = str(
-                account.get("last_token_refresh_at") or ""
-            )
-            current_token, current_refresh_token, current = self._credential_snapshot(active_token)
-            if not current or (current_token, current_refresh_token) != (active_token, refresh_token):
+                if recorded:
+                    raise
                 raise RefreshCredentialsChangedError() from exc
-            raise
-        except Exception as exc:
-            recorded = self._record_token_refresh_error(
-                active_token,
-                event,
-                str(exc or ""),
-                expected_access_token=active_token,
-                expected_refresh_token=refresh_token,
-                expected_last_token_refresh_at=str(
-                    account.get("last_token_refresh_at") or ""
-                ),
-            )
-            if recorded:
-                raise
-            raise RefreshCredentialsChangedError() from exc
+
+        if token_data is None:
+            if not has_login_creds:
+                raise OAuthRefreshError(0, "refresh_token_missing", "refresh token is missing")
+            try:
+                token_data = self._request_password_relogin(account)
+            except Exception as relogin_exc:
+                relogin_msg = self._credential_error_text(
+                    relogin_exc,
+                    account,
+                    access_token=active_token,
+                )
+                if terminal_rt_exc is not None:
+                    combined = TerminalRefreshTokenError(
+                        terminal_rt_exc.status_code,
+                        terminal_rt_exc.error_code,
+                        f"{terminal_rt_exc.description or 'refresh token invalid'}; 自动重登失败: {relogin_msg}",
+                    )
+                    combined.expected_access_token = active_token
+                    combined.expected_refresh_token = refresh_token
+                    combined.expected_last_token_refresh_at = str(
+                        account.get("last_token_refresh_at") or ""
+                    )
+                    current_token, current_refresh_token, current = self._credential_snapshot(active_token)
+                    if not current or (current_token, current_refresh_token) != (active_token, refresh_token):
+                        raise RefreshCredentialsChangedError() from relogin_exc
+                    raise combined from relogin_exc
+                recorded = self._record_token_refresh_error(
+                    active_token,
+                    event,
+                    f"自动重登失败: {relogin_msg}",
+                    expected_access_token=active_token,
+                    expected_refresh_token=refresh_token,
+                    expected_last_token_refresh_at=str(
+                        account.get("last_token_refresh_at") or ""
+                    ),
+                )
+                if recorded:
+                    raise
+                raise RefreshCredentialsChangedError() from relogin_exc
 
         return self._apply_refreshed_tokens(
             active_token,
@@ -1637,15 +1801,16 @@ class AccountService:
             needs_refresh = self._token_needs_refresh(active_token, force=force)
             refresh_backoff = not force and self._recent_token_refresh_error(account)
             refresh_token = str(account.get("refresh_token") or "").strip()
+            has_login_creds = self._has_login_credentials(account)
             current_generation = self._credential_generation(active_token, account)
             if (
                 expected_credentials is not None
                 and current_generation != expected_credentials
             ):
                 raise RefreshCredentialsChangedError()
-            if not refresh_token:
+            if not refresh_token and not has_login_creds:
                 return active_token
-            if account.get("refresh_token_invalid_at") and not force:
+            if account.get("refresh_token_invalid_at") and not force and not has_login_creds:
                 remaining = self._token_expires_in(active_token)
                 if remaining is None or remaining > 0:
                     return active_token
@@ -1847,8 +2012,14 @@ class AccountService:
                 for account in self._accounts.values()
                 if account.get("status") in {"正常", "限流"}
                 and account.get("last_remote_check_result") != "pending"
-                and str(account.get("refresh_token") or "").strip()
-                and not account.get("refresh_token_invalid_at")
+                and (
+                    (
+                        str(account.get("refresh_token") or "").strip()
+                        and not account.get("refresh_token_invalid_at")
+                    )
+                    or self._has_login_credentials(account)
+                )
+                and not self._recent_token_refresh_error(account)
                 and (token := str(account.get("access_token") or "").strip())
                 and self._token_needs_refresh(token)
             ]
@@ -2679,6 +2850,151 @@ class AccountService:
                 "proxy": normalized[0],
             }),
         )
+
+    @account_processing_batch
+    def upsert_authenticated_account(
+        self,
+        item: dict[str, Any],
+        *,
+        match_by_email: bool = True,
+    ) -> dict[str, Any]:
+        """Insert or update an authenticated Upstream Account, matching by token or email."""
+        prepared = self._prepare_account_payload(item, restore=False)
+        if prepared is None:
+            raise ValueError("access_token is required")
+
+        def persist(normalized_payload: dict[str, Any]) -> dict[str, Any]:
+            access_token = self._account_payload_token(normalized_payload)
+            if not access_token:
+                raise ValueError("access_token is required")
+            incoming_email = str(normalized_payload.get("email") or "").strip().lower()
+
+            with self._image_slot_condition:
+                resolved_token = self._resolve_access_token_locked(access_token)
+                matched_token: str | None = None
+                if resolved_token in self._accounts:
+                    matched_token = resolved_token
+                elif access_token in self._accounts:
+                    matched_token = access_token
+                else:
+                    fingerprint = self._access_token_fingerprint(access_token)
+                    for existing_token, existing_account in self._accounts.items():
+                        fps = self._normalize_access_token_fingerprints(
+                            existing_account.get("access_token_fingerprints"),
+                            existing_token,
+                        )
+                        if fingerprint in fps:
+                            matched_token = existing_token
+                            break
+                if matched_token is None and match_by_email and incoming_email:
+                    for existing_token, existing_account in self._accounts.items():
+                        existing_email = str(existing_account.get("email") or "").strip().lower()
+                        if existing_email and existing_email == incoming_email:
+                            matched_token = existing_token
+                            break
+
+                created = matched_token is None
+                old_token = matched_token or access_token
+                current = dict(self._accounts.get(matched_token) or {"created_at": self._now()})
+
+                updates = dict(normalized_payload)
+                if incoming_email:
+                    updates["email"] = incoming_email
+                # Preserve existing group/proxy/password/totp unless explicitly provided
+                if "group_id" not in updates and current.get("group_id"):
+                    updates["group_id"] = current.get("group_id")
+                if not str(updates.get("proxy") or "").strip() and current.get("proxy"):
+                    updates["proxy"] = current.get("proxy")
+                if not str(updates.get("password") or "") and current.get("password"):
+                    updates["password"] = current.get("password")
+                if not str(updates.get("totp_secret") or "").strip() and current.get("totp_secret"):
+                    updates["totp_secret"] = current.get("totp_secret")
+                if not str(updates.get("refresh_token") or "").strip() and current.get("refresh_token"):
+                    updates["refresh_token"] = current.get("refresh_token")
+                if not str(updates.get("id_token") or "").strip() and current.get("id_token"):
+                    updates["id_token"] = current.get("id_token")
+
+                incoming = self._refresh_token_aware_updates(
+                    current,
+                    updates,
+                    preserve_lifecycle=False,
+                )
+                if not incoming.get("created_at"):
+                    incoming.pop("created_at", None)
+
+                merged = {**current, **incoming, "access_token": access_token}
+                incoming_type = self._normalize_account_type(incoming.get("type"))
+                current_type = self._normalize_account_type(current.get("type"))
+                merged["type"] = incoming_type or current_type
+
+                # Preserve manual disabled state; recover abnormal state on fresh auth.
+                if current.get("status") == "\u7981\u7528":
+                    merged["status"] = "\u7981\u7528"
+                elif current.get("status") == "\u5f02\u5e38" or created:
+                    merged["status"] = "\u6b63\u5e38"
+                merged["invalid_count"] = 0
+                merged["last_invalid_at"] = None
+                merged["last_refresh_error"] = None
+                merged["last_refresh_error_at"] = None
+                merged["last_token_refresh_error"] = None
+                merged["last_token_refresh_error_at"] = None
+                if current.get("last_remote_check_result") == "invalid":
+                    merged["last_remote_check_result"] = None
+                    merged["last_remote_check_error"] = None
+                    merged["last_remote_check_error_at"] = None
+                    merged["last_remote_check_event"] = None
+                    merged["pending_auth_remove_invalid"] = None
+                    merged["pending_auth_scope"] = None
+
+                if not created and old_token != access_token:
+                    merged["access_token_fingerprints"] = self._normalize_access_token_fingerprints(
+                        [
+                            *(current.get("access_token_fingerprints") or []),
+                            self._access_token_fingerprint(old_token),
+                        ],
+                        access_token,
+                    )
+
+                account = self._normalize_account(merged)
+                if account is None:
+                    raise ValueError("account payload is invalid")
+
+                used_management_ids = {
+                    str(existing.get("management_id") or "").strip().lower()
+                    for tok, existing in self._accounts.items()
+                    if tok != old_token and str(existing.get("management_id") or "").strip()
+                }
+                account["management_id"] = self._unique_management_id(
+                    access_token,
+                    current.get("management_id") or account.get("management_id"),
+                    used_management_ids,
+                )
+
+                rotated = not created and old_token != access_token
+                alias_sources = {
+                    source
+                    for source in {old_token, *self._token_aliases}
+                    if self._resolve_access_token_locked(source) == old_token
+                } if rotated else set()
+                if rotated:
+                    self._accounts.pop(old_token, None)
+                self._accounts[access_token] = account
+                self._save_accounts()
+                if rotated:
+                    self._move_account_runtime_token_locked(access_token, alias_sources)
+                if created:
+                    self._cumulative_total += 1
+                    self._save_cumulative_total()
+                self._image_slot_condition.notify_all()
+                return {
+                    "created": created,
+                    "rotated": rotated,
+                    "management_id": account["management_id"],
+                    "access_token": access_token,
+                    "account": dict(account),
+                }
+
+        return self._with_normalized_proxy_updates(prepared, persist)
 
     @account_processing_batch
     def add_account_items(
@@ -4165,6 +4481,7 @@ class AccountService:
         image_scope: bool = False,
         allow_refresh_token_exchange: bool = True,
         preflight_refresh: bool = True,
+        proxy_override: str = "",
     ) -> dict[str, Any] | None:
         if not access_token:
             raise ValueError("access_token is required")
@@ -4177,9 +4494,19 @@ class AccountService:
         else:
             active_token = self.resolve_access_token(access_token) or access_token
         from services.openai_backend_api import InvalidAccessTokenError, OpenAIBackendAPI
+        from services.proxy_service import proxy_settings
+
+        override_ref = str(proxy_override or "").strip()
 
         def request_user_info(token: str) -> dict[str, Any]:
             with account_processing_slot():
+                if override_ref:
+                    override_profile = proxy_settings.get_profile(
+                        account={"proxy": override_ref},
+                        upstream=True,
+                    )
+                    with OpenAIBackendAPI(token, proxy_profile=override_profile) as backend:
+                        return backend.get_user_info()
                 with OpenAIBackendAPI(token) as backend:
                     return backend.get_user_info()
 
@@ -4536,6 +4863,7 @@ class AccountService:
                         (account or {}).get("refresh_token"),
                         (account or {}).get("id_token"),
                         (account or {}).get("password"),
+                        (account or {}).get("totp_secret"),
                     )
                     if value
                 )
@@ -4660,14 +4988,15 @@ class AccountService:
                     "code": "account_not_found",
                     "error": "account not found",
                 }
-            if not refresh_token:
+            has_login_creds = self._has_login_credentials(account)
+            if not refresh_token and not has_login_creds:
                 return active_token, account, False, {
                     "id": account_id,
                     "token": anonymize_token(active_token),
                     "code": "refresh_token_missing",
                     "error": "refresh token is missing",
                 }
-            if account.get("refresh_token_invalid_at"):
+            if account.get("refresh_token_invalid_at") and not has_login_creds:
                 return active_token, account, False, {
                     "id": account_id,
                     "token": anonymize_token(active_token),
@@ -5198,6 +5527,8 @@ class AccountService:
                     "refresh_token",
                     "id_token",
                     "password",
+                    "totp_secret",
+                    "oauth_client_id",
                     "type",
                     "plan_type",
                     "export_type",
@@ -5257,9 +5588,6 @@ class AccountService:
                 "expired": self._timestamp_to_iso(access_payload.get("exp")),
                 "last_refresh": self._timestamp_to_iso(access_payload.get("iat")),
             }
-            password = str(account.get("password") or "").strip()
-            if password:
-                item["password"] = password
             items.append(item)
         return items
 

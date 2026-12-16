@@ -38,6 +38,17 @@ HoverCard, without an extra badge or table column. They describe historical
 operations, not a permanently empty account. List rendering does not fetch
 upstream settings or memory contents.
 
+The Accounts Import Modal also owns two dedicated page-private panels:
+`AccountCredentialBatchImportPanel.vue` (TXT drag-drop/selection into an
+in-memory editable textarea, backend format preview with masked emails,
+`skip_invalid` toggle, Proxy Reference selector with optional account binding,
+and cancellable background progress via `AccountOperationDrawer`) and
+`AccountWebOAuthPanel.vue` (Codex loopback auto-callback polling + manual
+callback paste + Platform OAuth mode + Proxy Reference selection). Draft
+credential text is strictly in-memory and never persisted to browser storage.
+`AccountCredentialStatus.vue` renders backend-projected `has_login_credentials`,
+`has_totp_secret`, and `oauth_client_type` flags without reading raw secrets.
+
 ## Data path
 
 ```mermaid

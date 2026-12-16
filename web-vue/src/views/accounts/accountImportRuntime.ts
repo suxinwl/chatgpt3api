@@ -1,10 +1,14 @@
-import { nextTick, ref } from 'vue'
+import { nextTick, onUnmounted, ref } from 'vue'
 
 import { accountsApi, type AccountImportPayload, type AccountSourceType } from '@/api/accounts'
 import {
   accountImportsApi,
+  type CredentialImportPreviewResponse,
+  type OAuthLoginMode,
+  type OAuthSessionState,
   type RemoteAccountImportStarted,
 } from '@/api/accountImports'
+import { serializeProxyReference } from '@/api/proxy'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
 import type { useAccountBulkProgressRuntime } from './accountBulkProgressRuntime'
@@ -18,7 +22,8 @@ export {
 } from './remoteAccountImportTrackingRuntime'
 
 export const ACCOUNT_IMPORT_MODE_CATALOG = [
-  { label: 'OAuth 登录已有账号', value: 'oauth_login' },
+  { label: '账号密码 / 2FA 批量导入', value: 'credential_batch' },
+  { label: '网页登录授权（OAuth）', value: 'oauth_login' },
   { label: '导入完整备份文件', value: 'backup_json' },
   { label: '导入 Access Token', value: 'access_token' },
   { label: '导入 Session JSON', value: 'session_json' },
@@ -27,6 +32,26 @@ export const ACCOUNT_IMPORT_MODE_CATALOG = [
   { label: '从远程 CPA 服务器导入', value: 'remote_cpa' },
   { label: '从 Sub2API 服务器导入', value: 'sub2api' },
 ] as const
+
+export const MAX_CREDENTIAL_BATCH_BYTES = 1024 * 1024
+
+export function resolveImportProxyReference(
+  mode: string,
+  groupId: string,
+  customProxy: string,
+): { ok: true; proxy: string } | { ok: false; error: string } {
+  const normalized = String(mode || 'global').trim().toLowerCase()
+  if (normalized === 'global') return { ok: true, proxy: '' }
+  if (normalized === 'direct') return { ok: true, proxy: serializeProxyReference('direct') }
+  if (normalized === 'group') {
+    const cleanGroup = String(groupId || '').trim()
+    if (!cleanGroup) return { ok: false, error: '请先选择一个代理组' }
+    return { ok: true, proxy: serializeProxyReference('group', cleanGroup) }
+  }
+  const cleanCustom = String(customProxy || '').trim()
+  if (!cleanCustom) return { ok: false, error: '请填写自定义代理地址，或切换回默认出口' }
+  return { ok: true, proxy: serializeProxyReference('custom', cleanCustom) }
+}
 
 export type AccountImportMode = typeof ACCOUNT_IMPORT_MODE_CATALOG[number]['value']
 
@@ -148,13 +173,41 @@ export function parseSessionJsonPayload(rawText: string) {
 export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
   const importBusy = ref(false)
   const showImportModal = ref(false)
-  const importMode = ref<AccountImportMode>('access_token')
+  const importMode = ref<AccountImportMode>('credential_batch')
   const importTargetGroupValue = ref('__preserve__')
+
+  // Credential batch import draft state (strictly in-memory; never written to browser storage)
+  const credentialBatchText = ref('')
+  const credentialBatchFileLabel = ref('')
+  const credentialBatchSkipInvalid = ref(false)
+  const credentialBatchPreview = ref<CredentialImportPreviewResponse | null>(null)
+  const credentialBatchPreviewSource = ref('')
+  const credentialBatchPreviewLoading = ref(false)
+  const credentialBatchPreviewDirty = ref(false)
+  const credentialBatchProxyMode = ref('global')
+  const credentialBatchProxyGroupId = ref('')
+  const credentialBatchCustomProxy = ref('')
+  const credentialBatchBindProxy = ref(false)
+  const activeCancellableProgressId = ref('')
+
+  // Enhanced Web OAuth state (Codex loopback + Platform manual)
+  const oauthMode = ref<OAuthLoginMode>('codex')
   const oauthEmailHint = ref('')
   const oauthCallbackText = ref('')
   const oauthSessionId = ref('')
   const oauthAuthorizeUrl = ref('')
   const oauthRedirectUriPrefix = ref('')
+  const oauthCallbackListening = ref(false)
+  const oauthCallbackBlocked = ref('')
+  const oauthSessionState = ref<OAuthSessionState | ''>('')
+  const oauthSessionSummary = ref('')
+  const oauthProxyMode = ref('global')
+  const oauthProxyGroupId = ref('')
+  const oauthCustomProxy = ref('')
+  const oauthBindProxy = ref(false)
+  let oauthPollTimer: ReturnType<typeof setTimeout> | null = null
+  let oauthPollInFlight = false
+
   const manualTokenText = ref('')
   const sessionJsonText = ref('')
   const toast = useToast()
@@ -165,11 +218,264 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
     importTargetGroupValue.value === '__preserve__' ? null : importTargetGroupValue.value
   )
 
-  function setImportMode(mode: AccountImportMode) {
-    importMode.value = mode
+  function stopOAuthSessionPolling() {
+    if (oauthPollTimer !== null) {
+      clearTimeout(oauthPollTimer)
+      oauthPollTimer = null
+    }
   }
 
-  async function openImportModal(mode: AccountImportMode = 'access_token') {
+  function scheduleOAuthSessionPoll() {
+    stopOAuthSessionPolling()
+    if (
+      !showImportModal.value
+      || !oauthSessionId.value
+      || oauthMode.value !== 'codex'
+      || !oauthCallbackListening.value
+      || (oauthSessionState.value !== 'waiting' && oauthSessionState.value !== 'exchanging')
+    ) {
+      return
+    }
+    oauthPollTimer = setTimeout(() => {
+      void pollOAuthSessionOnce()
+    }, 1000)
+  }
+
+  async function pollOAuthSessionOnce() {
+    if (oauthPollInFlight) return
+    const sid = oauthSessionId.value.trim()
+    if (!sid || !showImportModal.value) {
+      stopOAuthSessionPolling()
+      return
+    }
+    oauthPollInFlight = true
+    try {
+      const status = await accountImportsApi.getOAuthLoginSession(sid)
+      if (sid !== oauthSessionId.value.trim()) return
+      oauthSessionState.value = status.state
+      oauthCallbackListening.value = Boolean(status.callback_listening)
+      oauthCallbackBlocked.value = String(status.callback_blocked || '')
+      if (status.state === 'done') {
+        stopOAuthSessionPolling()
+        const label = status.account_label || status.account_id || '账号'
+        const quotaPart = status.quota_label ? ` · 生图额度 ${status.quota_label}` : ''
+        oauthSessionSummary.value = status.error
+          ? `账号 ${label} 已入池，额度同步失败：${status.error}`
+          : `账号 ${label} 已通过本机回调授权入池${quotaPart}`
+        toast.success(`网页授权成功：${label}${quotaPart}`)
+        refreshAccountListInBackground()
+        return
+      }
+      if (status.state === 'failed') {
+        stopOAuthSessionPolling()
+        oauthSessionSummary.value = status.error || '网页授权失败，请重新生成授权链接'
+        toast.error(oauthSessionSummary.value)
+        return
+      }
+      if (status.state === 'canceled') {
+        stopOAuthSessionPolling()
+        oauthSessionSummary.value = status.error || '当前授权会话已取消'
+        return
+      }
+      scheduleOAuthSessionPoll()
+    } catch {
+      // Transient poll error; keep polling only while session is active and modal is open.
+      scheduleOAuthSessionPoll()
+    } finally {
+      oauthPollInFlight = false
+    }
+  }
+
+  function resumeOAuthSessionPolling() {
+    scheduleOAuthSessionPoll()
+  }
+
+  function setCredentialBatchText(value: string) {
+    credentialBatchText.value = value
+    credentialBatchPreviewDirty.value = (
+      credentialBatchPreview.value !== null
+      && value !== credentialBatchPreviewSource.value
+    )
+  }
+
+  function clearCredentialBatch() {
+    credentialBatchText.value = ''
+    credentialBatchFileLabel.value = ''
+    credentialBatchPreview.value = null
+    credentialBatchPreviewSource.value = ''
+    credentialBatchPreviewDirty.value = false
+  }
+
+  async function previewCredentialBatch() {
+    const raw = credentialBatchText.value
+    if (!raw.trim()) {
+      toast.warning('请先选择 TXT 文件或在文本框输入账号列表')
+      return null
+    }
+    if (new TextEncoder().encode(raw).length > MAX_CREDENTIAL_BATCH_BYTES) {
+      toast.error('账号列表超过 1 MiB，请分批导入')
+      return null
+    }
+    credentialBatchPreviewLoading.value = true
+    try {
+      const preview = await accountImportsApi.previewCredentialImport(raw)
+      credentialBatchPreview.value = preview
+      credentialBatchPreviewSource.value = raw
+      credentialBatchPreviewDirty.value = false
+      if (preview.error_count > 0 && !credentialBatchSkipInvalid.value) {
+        toast.warning(`已检查：${preview.count} 条有效，${preview.error_count} 行格式错误，可直接修改或勾选跳过错误行`)
+      } else if (preview.error_count > 0) {
+        toast.info(`已检查：${preview.count} 条有效（将跳过 ${preview.error_count} 行错误）`)
+      } else {
+        toast.success(`格式检查通过：共 ${preview.count} 条有效账号${preview.duplicates ? `（去重 ${preview.duplicates} 条）` : ''}`)
+      }
+      return preview
+    } catch (error) {
+      credentialBatchPreview.value = null
+      options.setError('检查账号格式失败', error)
+      return null
+    } finally {
+      credentialBatchPreviewLoading.value = false
+    }
+  }
+
+  async function loadCredentialBatchFile(file: File | null | undefined) {
+    if (!file || importBusy.value) return
+    if (file.size > MAX_CREDENTIAL_BATCH_BYTES) {
+      toast.error('请选择小于 1 MiB 的 TXT 文件')
+      return
+    }
+    if (!/\.txt$/i.test(file.name) && file.type !== 'text/plain') {
+      toast.error('请使用 .txt 文本文件')
+      return
+    }
+    try {
+      const text = await file.text()
+      credentialBatchFileLabel.value = `${file.name} · ${Math.max(1, Math.ceil(file.size / 1024))} KiB（已填入下方文本框，可直接编辑）`
+      credentialBatchText.value = text
+      credentialBatchPreviewDirty.value = true
+      await previewCredentialBatch()
+    } catch (error) {
+      options.setError('读取 TXT 文件失败', error)
+    }
+  }
+
+  async function requestCancelActiveImport() {
+    const progressId = activeCancellableProgressId.value.trim()
+    if (!progressId) return false
+    try {
+      await accountsApi.cancelOperation(progressId)
+      toast.info('已请求停止导入，正在等待当前账号收尾...')
+      return true
+    } catch (error) {
+      options.setError('停止导入失败', error)
+      return false
+    }
+  }
+
+  async function startCredentialBatchImport() {
+    if (importBusy.value) return
+    const text = credentialBatchText.value
+    if (!text.trim()) {
+      toast.warning('请先选择 TXT 文件或输入账号列表')
+      return
+    }
+    const proxyCheck = resolveImportProxyReference(
+      credentialBatchProxyMode.value,
+      credentialBatchProxyGroupId.value,
+      credentialBatchCustomProxy.value,
+    )
+    if (!proxyCheck.ok) {
+      toast.warning(proxyCheck.error)
+      return
+    }
+
+    let preview = credentialBatchPreview.value
+    if (!preview || credentialBatchPreviewDirty.value || text !== credentialBatchPreviewSource.value) {
+      preview = await previewCredentialBatch()
+      if (!preview) return
+    }
+    if (!preview.count) {
+      toast.warning('没有可导入的有效账号，请检查文本框内容')
+      return
+    }
+    if (preview.error_count > 0 && !credentialBatchSkipInvalid.value) {
+      toast.warning(`仍有 ${preview.error_count} 行格式错误：请直接修改，或勾选「跳过格式错误行，仅导入有效账号」`)
+      return
+    }
+
+    importBusy.value = true
+    showImportModal.value = false
+    await options.bulkProgress.start('账号密码 / 2FA 批量导入', preview.count, 'import', {
+      stoppable: true,
+    })
+    options.bulkProgress.update({
+      total: preview.count,
+      processed: 0,
+      stage: 'read_credentials',
+      stage_label: '准备后台登录与入池',
+    })
+
+    try {
+      const started = await accountImportsApi.startCredentialImport({
+        text,
+        skip_invalid: credentialBatchSkipInvalid.value,
+        proxy: proxyCheck.proxy,
+        bind_proxy_to_accounts: credentialBatchProxyMode.value !== 'global' && credentialBatchBindProxy.value,
+        target_group_id: targetGroupId(),
+      })
+      activeCancellableProgressId.value = started.progress_id
+      const polled = await accountsApi.pollOperationById(
+        started.progress_id,
+        (progress) => {
+          options.bulkProgress.update({
+            ...progress,
+            total: Math.max(1, Number(progress.total || started.total)),
+            processed: Math.min(Number(progress.total || started.total), Number(progress.processed || 0)),
+            done: false,
+          })
+        },
+        { targetCount: started.total },
+      )
+      const finalProgress = polled.progress
+      if (!finalProgress) throw new Error('批量导入响应缺少进度投影')
+      options.bulkProgress.finish({
+        ...finalProgress,
+        total: Number(finalProgress.total || started.total),
+        processed: Number(finalProgress.processed || started.total),
+      })
+      const failedCount = Array.isArray(finalProgress.result?.errors) ? finalProgress.result.errors.length : 0
+      const cancelled = Boolean(finalProgress.cancelled || finalProgress.result?.cancelled)
+      if (failedCount === 0 && !cancelled) {
+        clearCredentialBatch()
+      }
+      refreshAccountListInBackground()
+    } catch (error) {
+      const message = options.normalizeErrorMessage(error)
+      options.bulkProgress.fail(
+        preview.count,
+        Number(options.bulkProgress.refreshProgress.value?.processed || 0),
+        message,
+      )
+      options.setError('账号批量导入失败', error, false)
+      refreshAccountListInBackground()
+    } finally {
+      activeCancellableProgressId.value = ''
+      importBusy.value = false
+      options.bulkProgress.end()
+    }
+  }
+
+  function setImportMode(mode: AccountImportMode) {
+    importMode.value = mode
+    if (mode === 'oauth_login') {
+      scheduleOAuthSessionPoll()
+    } else {
+      stopOAuthSessionPolling()
+    }
+  }
+
+  async function openImportModal(mode: AccountImportMode = 'credential_batch') {
     if (options.bulkProgress.batchBusy.value) {
       toast.warning('请等待当前账号任务完成')
       return
@@ -182,8 +488,13 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
 
   function closeImportModal() {
     if (importBusy.value) return
+    stopOAuthSessionPolling()
     showImportModal.value = false
   }
+
+  onUnmounted(() => {
+    stopOAuthSessionPolling()
+  })
 
   function refreshAccountListInBackground() {
     void options.loadData({ silentErrorToast: true }).catch(() => {})
@@ -450,23 +761,66 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
   }
 
   async function startOAuthLogin() {
+    const proxyCheck = resolveImportProxyReference(
+      oauthProxyMode.value,
+      oauthProxyGroupId.value,
+      oauthCustomProxy.value,
+    )
+    if (!proxyCheck.ok) {
+      toast.warning(proxyCheck.error)
+      return
+    }
+    stopOAuthSessionPolling()
     importBusy.value = true
     try {
-      const result = await accountImportsApi.startOAuthLogin(oauthEmailHint.value)
+      const result = await accountImportsApi.startOAuthLogin({
+        mode: oauthMode.value,
+        email_hint: oauthEmailHint.value,
+        proxy: proxyCheck.proxy,
+        bind_proxy_to_account: oauthProxyMode.value !== 'global' && oauthBindProxy.value,
+        target_group_id: targetGroupId(),
+      })
       oauthSessionId.value = String(result.session_id || '')
       oauthAuthorizeUrl.value = String(result.authorize_url || '')
       oauthRedirectUriPrefix.value = String(result.redirect_uri_prefix || '')
+      oauthCallbackListening.value = Boolean(result.callback_listening)
+      oauthCallbackBlocked.value = String(result.callback_blocked || '')
+      oauthSessionState.value = 'waiting'
+      oauthSessionSummary.value = ''
       oauthCallbackText.value = ''
       if (!oauthSessionId.value || !oauthAuthorizeUrl.value) {
         throw new Error('后端没有返回完整的 OAuth 授权会话')
       }
-      window.open(oauthAuthorizeUrl.value, '_blank', 'noopener,noreferrer')
-      toast.success('OAuth 授权链接已生成')
+      toast.success(
+        result.mode === 'codex' && result.callback_listening
+          ? '授权链接已生成（已开启本机 1455 自动回调监听）'
+          : 'OAuth 授权链接已生成，可点击打开或复制链接',
+      )
+      scheduleOAuthSessionPoll()
     } catch (error) {
       options.setError('生成 OAuth 授权链接失败', error)
     } finally {
       importBusy.value = false
     }
+  }
+
+  async function cancelOAuthLogin() {
+    stopOAuthSessionPolling()
+    const sid = oauthSessionId.value.trim()
+    if (!sid) return
+    try {
+      await accountImportsApi.cancelOAuthLogin(sid)
+    } catch {
+      // Session may have already expired or completed.
+    }
+    oauthSessionId.value = ''
+    oauthAuthorizeUrl.value = ''
+    oauthRedirectUriPrefix.value = ''
+    oauthCallbackListening.value = false
+    oauthCallbackBlocked.value = ''
+    oauthSessionState.value = 'canceled'
+    oauthSessionSummary.value = '已取消当前网页授权会话'
+    oauthCallbackText.value = ''
   }
 
   function openOAuthAuthorizeUrl() {
@@ -502,15 +856,25 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
       toast.warning('请先粘贴 callback URL 或 code')
       return
     }
+    const proxyCheck = resolveImportProxyReference(
+      oauthProxyMode.value,
+      oauthProxyGroupId.value,
+      oauthCustomProxy.value,
+    )
+    if (!proxyCheck.ok) {
+      toast.warning(proxyCheck.error)
+      return
+    }
 
+    stopOAuthSessionPolling()
     importBusy.value = true
     showImportModal.value = false
-    await options.bulkProgress.start('OAuth 登录导入', 1, 'import')
+    await options.bulkProgress.start('网页 OAuth 登录导入', 1, 'import')
     options.bulkProgress.update({
       total: 1,
       processed: 0,
-      stage: 'read_credentials',
-      stage_label: '读取凭据',
+      stage: 'save_accounts',
+      stage_label: '换取令牌并同步生图额度',
     })
     let added = 0
     let skipped = 0
@@ -519,16 +883,17 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
     const errors: string[] = []
     let credentialsSaved = false
     try {
-      options.bulkProgress.update({
-        total: 1,
-        processed: 0,
-        stage: 'save_accounts',
-        stage_label: '保存账号',
+      const result = await accountImportsApi.finishOAuthLogin({
+        session_id: sessionId,
+        callback,
+        target_group_id: targetGroupId(),
+        proxy: proxyCheck.proxy,
+        bind_proxy_to_account: oauthProxyMode.value !== 'global' && oauthBindProxy.value,
       })
-      const result = await accountImportsApi.finishOAuthLogin(sessionId, callback, targetGroupId())
       credentialsSaved = true
       added = Math.max(0, Number(result.added || 0))
       skipped = Math.max(0, Number(result.skipped || 0))
+      synced = Math.max(0, Number(result.synced || 0))
       accountIds = Array.from(new Set(result.updated_ids || []))
       options.bulkProgress.appendEvents(result.events || [])
       errors.push(
@@ -537,7 +902,7 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
           .filter(Boolean),
       )
 
-      if (accountIds.length > 0) {
+      if (synced === 0 && errors.length === 0 && accountIds.length > 0) {
         options.bulkProgress.update({
           total: 1,
           processed: 0,
@@ -578,6 +943,10 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
       oauthSessionId.value = ''
       oauthAuthorizeUrl.value = ''
       oauthRedirectUriPrefix.value = ''
+      oauthCallbackListening.value = false
+      oauthCallbackBlocked.value = ''
+      oauthSessionState.value = ''
+      oauthSessionSummary.value = ''
       refreshAccountListInBackground()
     } catch (error) {
       const message = options.normalizeErrorMessage(error)
@@ -604,6 +973,10 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
         oauthSessionId.value = ''
         oauthAuthorizeUrl.value = ''
         oauthRedirectUriPrefix.value = ''
+        oauthCallbackListening.value = false
+        oauthCallbackBlocked.value = ''
+        oauthSessionState.value = ''
+        oauthSessionSummary.value = ''
         refreshAccountListInBackground()
       }
     } finally {
@@ -699,23 +1072,51 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
     importMode,
     importModeOptions,
     importTargetGroupValue,
+    credentialBatchText,
+    credentialBatchFileLabel,
+    credentialBatchSkipInvalid,
+    credentialBatchPreview,
+    credentialBatchPreviewLoading,
+    credentialBatchPreviewDirty,
+    credentialBatchProxyMode,
+    credentialBatchProxyGroupId,
+    credentialBatchCustomProxy,
+    credentialBatchBindProxy,
+    oauthMode,
     oauthEmailHint,
     oauthCallbackText,
     oauthSessionId,
     oauthAuthorizeUrl,
     oauthRedirectUriPrefix,
+    oauthCallbackListening,
+    oauthCallbackBlocked,
+    oauthSessionState,
+    oauthSessionSummary,
+    oauthProxyMode,
+    oauthProxyGroupId,
+    oauthCustomProxy,
+    oauthBindProxy,
     manualTokenText,
     sessionJsonText,
     setImportMode,
     openImportModal,
     closeImportModal,
+    setCredentialBatchText,
+    loadCredentialBatchFile,
+    previewCredentialBatch,
+    clearCredentialBatch,
+    startCredentialBatchImport,
+    requestCancelActiveImport,
     importManualTokenText,
     importTokenTextFile,
     importSessionJson,
     startOAuthLogin,
+    cancelOAuthLogin,
     openOAuthAuthorizeUrl,
     copyOAuthAuthorizeUrl,
     finishOAuthLogin,
+    stopOAuthSessionPolling,
+    resumeOAuthSessionPolling,
     importLocalAccountFiles,
     updateRemoteImportProgress,
     startRemoteImportTracking,

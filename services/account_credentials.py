@@ -102,6 +102,7 @@ def project_upstream_credential_availability(
     *,
     access_confirmed_invalid: bool = False,
     refresh_confirmed_invalid: bool = False,
+    has_login_credentials: bool = False,
     now_seconds: int | None = None,
 ) -> UpstreamCredentialAvailability:
     """Project whether one Upstream Account can execute or recover a request."""
@@ -120,7 +121,7 @@ def project_upstream_credential_availability(
     )
     if access.status != "invalid":
         status: CredentialAvailabilityStatus = "usable"
-    elif refresh_status == "valid":
+    elif refresh_status == "valid" or has_login_credentials:
         status = "recoverable"
     else:
         status = "unavailable"

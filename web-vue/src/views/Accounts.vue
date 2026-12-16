@@ -159,7 +159,7 @@
                 <EmptyState
                   plain
                   title="暂无账号数据"
-                  description="可以先用 OAuth 登录已有账号，也可以导入 Access Token、Session JSON 或账号 JSON 文件。"
+                  description="可以通过账号密码 / 2FA 批量导入、网页登录授权（OAuth），或导入 Access Token、Session JSON 与账号备份文件。"
                 />
         </template>
         <AccountTableRow
@@ -578,11 +578,14 @@
       :open="showImportModal"
       aria-label="导入账号"
       :z-index="120"
+      max-width="clamp(48rem, 64vw, 72rem)"
+      scrollable
+      @close="closeImportModal"
     >
             <ModalHeader title="导入账号" :close-disabled="importModalBusy" compact @close="closeImportModal" />
 
-            <div class="grid grid-cols-1 gap-0 md:grid-cols-[15rem_1fr]">
-              <div class="flex flex-col border-b border-border bg-muted/20 p-3 md:border-b-0 md:border-r">
+            <div class="flex min-h-0 flex-1 flex-col overflow-y-auto md:grid md:grid-cols-[15rem_1fr] md:overflow-hidden">
+              <div class="flex shrink-0 flex-col border-b border-border bg-muted/20 p-3 md:min-h-0 md:overflow-y-auto md:border-b-0 md:border-r">
                 <div class="space-y-1">
                   <button
                     v-for="option in importModeOptions"
@@ -605,65 +608,68 @@
                 />
               </div>
 
-              <div class="min-h-[clamp(26rem,55vh,42rem)] p-4">
-                <div v-if="importMode === 'oauth_login'" class="space-y-3">
-                  <ImportModePanel
-                    title="OAuth 登录已有账号"
-                    description="用浏览器登录 ChatGPT，回填 callback URL 后保存 RT，用于 AT 临期自动续期。"
-                  />
-                  <div class="grid grid-cols-1 gap-3">
-                    <label class="block text-xs">
-                      <span class="ui-field-label">账号邮箱（可选）</span>
-                      <Input
-                        :model-value="oauthEmailHint"
-                        type="email"
-                        block
-                        placeholder="name@example.com"
-                        :disabled="importBusy"
-                        @update:model-value="oauthEmailHint = $event.trim()"
-                      />
-                    </label>
+              <div class="min-w-0 p-4 md:min-h-0 md:overflow-y-auto">
+                <AccountCredentialBatchImportPanel
+                  v-if="importMode === 'credential_batch'"
+                  :text="credentialBatchText"
+                  :file-label="credentialBatchFileLabel"
+                  :skip-invalid="credentialBatchSkipInvalid"
+                  :preview="credentialBatchPreview"
+                  :preview-loading="credentialBatchPreviewLoading"
+                  :preview-dirty="credentialBatchPreviewDirty"
+                  :busy="importBusy"
+                  :proxy-mode="credentialBatchProxyMode"
+                  :proxy-mode-options="accountProxyModeOptions"
+                  :proxy-group-id="credentialBatchProxyGroupId"
+                  :proxy-group-options="proxyGroupOptions"
+                  :custom-proxy="credentialBatchCustomProxy"
+                  :bind-proxy-to-accounts="credentialBatchBindProxy"
+                  :groups-loading="accountGroupsLoading"
+                  @update:text="setCredentialBatchText"
+                  @update:skip-invalid="credentialBatchSkipInvalid = $event"
+                  @update:proxy-mode="credentialBatchProxyMode = $event"
+                  @update:proxy-group-id="credentialBatchProxyGroupId = $event"
+                  @update:custom-proxy="credentialBatchCustomProxy = $event"
+                  @update:bind-proxy-to-accounts="credentialBatchBindProxy = $event"
+                  @load-file="loadCredentialBatchFile"
+                  @preview="previewCredentialBatch"
+                  @clear="clearCredentialBatch"
+                  @start="startCredentialBatchImport"
+                />
 
-                    <div class="flex flex-wrap gap-2">
-                      <Button size="xs" variant="primary" :disabled="importBusy" @click="startOAuthLogin">
-                        {{ oauthAuthorizeUrl ? '重新生成授权链接' : '生成并打开授权页面' }}
-                      </Button>
-                      <Button v-if="oauthAuthorizeUrl" size="xs" variant="outline" :disabled="importBusy" @click="openOAuthAuthorizeUrl">
-                        打开授权页面
-                      </Button>
-                      <Button v-if="oauthAuthorizeUrl" size="xs" variant="outline" :disabled="importBusy" @click="copyOAuthAuthorizeUrl">
-                        复制授权链接
-                      </Button>
-                    </div>
-
-                    <SurfaceBox v-if="oauthAuthorizeUrl" tone="muted" density="compact" wrap>
-                      授权链接已生成。登录完成后，把浏览器最终跳转到的 callback URL 粘贴到下方。
-                      <span v-if="oauthRedirectUriPrefix">目标地址：{{ oauthRedirectUriPrefix }}</span>
-                    </SurfaceBox>
-
-                    <label class="block text-xs">
-                      <span class="ui-field-label">Callback URL / Code</span>
-                      <textarea
-                        v-model.trim="oauthCallbackText"
-                        rows="5"
-                        class="ui-textarea-sm font-mono"
-                        placeholder="粘贴完整 callback URL，或只粘贴 code"
-                        :disabled="importBusy || !oauthSessionId"
-                      ></textarea>
-                    </label>
-
-                    <div class="flex justify-end">
-                      <Button
-                        size="xs"
-                        variant="primary"
-                        :disabled="importBusy || !oauthSessionId || !oauthCallbackText.trim()"
-                        @click="finishOAuthLogin"
-                      >
-                        {{ importBusy ? '导入中...' : '完成导入' }}
-                      </Button>
-                    </div>
-                  </div>
-                </div>
+                <AccountWebOAuthPanel
+                  v-else-if="importMode === 'oauth_login'"
+                  :oauth-mode="oauthMode"
+                  :email-hint="oauthEmailHint"
+                  :session-id="oauthSessionId"
+                  :authorize-url="oauthAuthorizeUrl"
+                  :redirect-uri-prefix="oauthRedirectUriPrefix"
+                  :callback-text="oauthCallbackText"
+                  :callback-listening="oauthCallbackListening"
+                  :callback-blocked="oauthCallbackBlocked"
+                  :session-state="oauthSessionState"
+                  :session-summary="oauthSessionSummary"
+                  :busy="importBusy"
+                  :proxy-mode="oauthProxyMode"
+                  :proxy-mode-options="accountProxyModeOptions"
+                  :proxy-group-id="oauthProxyGroupId"
+                  :proxy-group-options="proxyGroupOptions"
+                  :custom-proxy="oauthCustomProxy"
+                  :bind-proxy-to-account="oauthBindProxy"
+                  :groups-loading="accountGroupsLoading"
+                  @update:oauth-mode="oauthMode = $event"
+                  @update:email-hint="oauthEmailHint = $event"
+                  @update:callback-text="oauthCallbackText = $event"
+                  @update:proxy-mode="oauthProxyMode = $event"
+                  @update:proxy-group-id="oauthProxyGroupId = $event"
+                  @update:custom-proxy="oauthCustomProxy = $event"
+                  @update:bind-proxy-to-account="oauthBindProxy = $event"
+                  @start="startOAuthLogin"
+                  @open="openOAuthAuthorizeUrl"
+                  @copy="copyOAuthAuthorizeUrl"
+                  @cancel="cancelOAuthLogin"
+                  @finish="finishOAuthLogin"
+                />
 
                 <div v-else-if="importMode === 'access_token'" class="space-y-3">
                   <ImportModePanel
@@ -797,11 +803,13 @@ import StateBadge from '@/components/ai/StateBadge.vue'
 import StateBlock from '@/components/ai/StateBlock.vue'
 import SurfaceBox from '@/components/ai/SurfaceBox.vue'
 import type { Account } from '@/api/accounts'
+import AccountCredentialBatchImportPanel from './accounts/AccountCredentialBatchImportPanel.vue'
 import AccountGridCard from './accounts/AccountGridCard.vue'
 import AccountImportTargetGroupField from './accounts/AccountImportTargetGroupField.vue'
 import AccountOperationDrawer from './accounts/AccountOperationDrawer.vue'
 import AccountTestModal from './accounts/AccountTestModal.vue'
 import AccountTableRow from './accounts/AccountTableRow.vue'
+import AccountWebOAuthPanel from './accounts/AccountWebOAuthPanel.vue'
 import { useAccountsPage } from './accounts/useAccountsPage'
 import { useListLayoutPreference } from '@/composables/useListLayoutPreference'
 import { useAccountActionMenuRuntime } from './accounts/accountActionMenuRuntime'
@@ -859,11 +867,30 @@ const {
   importMode,
   importModeOptions,
   importTargetGroupValue,
+  credentialBatchText,
+  credentialBatchFileLabel,
+  credentialBatchSkipInvalid,
+  credentialBatchPreview,
+  credentialBatchPreviewLoading,
+  credentialBatchPreviewDirty,
+  credentialBatchProxyMode,
+  credentialBatchProxyGroupId,
+  credentialBatchCustomProxy,
+  credentialBatchBindProxy,
+  oauthMode,
   oauthEmailHint,
   oauthCallbackText,
   oauthSessionId,
   oauthAuthorizeUrl,
   oauthRedirectUriPrefix,
+  oauthCallbackListening,
+  oauthCallbackBlocked,
+  oauthSessionState,
+  oauthSessionSummary,
+  oauthProxyMode,
+  oauthProxyGroupId,
+  oauthCustomProxy,
+  oauthBindProxy,
   manualTokenText,
   sessionJsonText,
   accountGroups,
@@ -924,10 +951,16 @@ const {
   setAccountGroupProxyMode,
   selectAccountGroupProxyGroup,
   setAccountGroupCustomProxyInput,
+  setCredentialBatchText,
+  loadCredentialBatchFile,
+  previewCredentialBatch,
+  clearCredentialBatch,
+  startCredentialBatchImport,
   importManualTokenText,
   importTokenTextFile,
   importSessionJson,
   startOAuthLogin,
+  cancelOAuthLogin,
   openOAuthAuthorizeUrl,
   copyOAuthAuthorizeUrl,
   finishOAuthLogin,

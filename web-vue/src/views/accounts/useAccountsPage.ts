@@ -233,11 +233,30 @@ export function useAccountsPage() {
   const importMode = accountImport.importMode
   const importModeOptions = accountImport.importModeOptions
   const importTargetGroupValue = accountImport.importTargetGroupValue
+  const credentialBatchText = accountImport.credentialBatchText
+  const credentialBatchFileLabel = accountImport.credentialBatchFileLabel
+  const credentialBatchSkipInvalid = accountImport.credentialBatchSkipInvalid
+  const credentialBatchPreview = accountImport.credentialBatchPreview
+  const credentialBatchPreviewLoading = accountImport.credentialBatchPreviewLoading
+  const credentialBatchPreviewDirty = accountImport.credentialBatchPreviewDirty
+  const credentialBatchProxyMode = accountImport.credentialBatchProxyMode
+  const credentialBatchProxyGroupId = accountImport.credentialBatchProxyGroupId
+  const credentialBatchCustomProxy = accountImport.credentialBatchCustomProxy
+  const credentialBatchBindProxy = accountImport.credentialBatchBindProxy
+  const oauthMode = accountImport.oauthMode
   const oauthEmailHint = accountImport.oauthEmailHint
   const oauthCallbackText = accountImport.oauthCallbackText
   const oauthSessionId = accountImport.oauthSessionId
   const oauthAuthorizeUrl = accountImport.oauthAuthorizeUrl
   const oauthRedirectUriPrefix = accountImport.oauthRedirectUriPrefix
+  const oauthCallbackListening = accountImport.oauthCallbackListening
+  const oauthCallbackBlocked = accountImport.oauthCallbackBlocked
+  const oauthSessionState = accountImport.oauthSessionState
+  const oauthSessionSummary = accountImport.oauthSessionSummary
+  const oauthProxyMode = accountImport.oauthProxyMode
+  const oauthProxyGroupId = accountImport.oauthProxyGroupId
+  const oauthCustomProxy = accountImport.oauthCustomProxy
+  const oauthBindProxy = accountImport.oauthBindProxy
   const manualTokenText = accountImport.manualTokenText
   const sessionJsonText = accountImport.sessionJsonText
 
@@ -263,7 +282,10 @@ export function useAccountsPage() {
     }
   }
 
-  const requestStopRefreshProgress = accountBulkActions.requestStopRefreshProgress
+  function requestStopRefreshProgress() {
+    accountBulkActions.requestStopRefreshProgress()
+    void accountImport.requestCancelActiveImport()
+  }
   const runBulkAction = (...args: Parameters<typeof accountBulkActions.runBulkAction>) => (
     runBatchInteraction(() => accountBulkActions.runBulkAction(...args))
   )
@@ -323,10 +345,16 @@ export function useAccountsPage() {
   const setImportMode = accountImport.setImportMode
   const openImportModal = accountImport.openImportModal
   const closeImportModal = accountImport.closeImportModal
+  const setCredentialBatchText = accountImport.setCredentialBatchText
+  const loadCredentialBatchFile = accountImport.loadCredentialBatchFile
+  const previewCredentialBatch = accountImport.previewCredentialBatch
+  const clearCredentialBatch = accountImport.clearCredentialBatch
+  const startCredentialBatchImport = accountImport.startCredentialBatchImport
   const importManualTokenText = accountImport.importManualTokenText
   const importTokenTextFile = accountImport.importTokenTextFile
   const importSessionJson = accountImport.importSessionJson
   const startOAuthLogin = accountImport.startOAuthLogin
+  const cancelOAuthLogin = accountImport.cancelOAuthLogin
   const openOAuthAuthorizeUrl = accountImport.openOAuthAuthorizeUrl
   const copyOAuthAuthorizeUrl = accountImport.copyOAuthAuthorizeUrl
   const finishOAuthLogin = accountImport.finishOAuthLogin
@@ -391,12 +419,20 @@ export function useAccountsPage() {
   })
   pageRuntime.onActivate(() => {
     void resumeRemoteImportTracking()
+    accountImport.resumeOAuthSessionPolling()
   })
   pageRuntime.onShow(() => {
     void resumeRemoteImportTracking()
+    accountImport.resumeOAuthSessionPolling()
   })
-  pageRuntime.onDeactivate(stopRemoteImportTracking)
-  pageRuntime.onHide(stopRemoteImportTracking)
+  pageRuntime.onDeactivate(() => {
+    stopRemoteImportTracking()
+    accountImport.stopOAuthSessionPolling()
+  })
+  pageRuntime.onHide(() => {
+    stopRemoteImportTracking()
+    accountImport.stopOAuthSessionPolling()
+  })
   const setViewMode = pageLifecycle.setViewMode
 
   return {
@@ -441,11 +477,30 @@ export function useAccountsPage() {
     importMode,
     importModeOptions,
     importTargetGroupValue,
+    credentialBatchText,
+    credentialBatchFileLabel,
+    credentialBatchSkipInvalid,
+    credentialBatchPreview,
+    credentialBatchPreviewLoading,
+    credentialBatchPreviewDirty,
+    credentialBatchProxyMode,
+    credentialBatchProxyGroupId,
+    credentialBatchCustomProxy,
+    credentialBatchBindProxy,
+    oauthMode,
     oauthEmailHint,
     oauthCallbackText,
     oauthSessionId,
     oauthAuthorizeUrl,
     oauthRedirectUriPrefix,
+    oauthCallbackListening,
+    oauthCallbackBlocked,
+    oauthSessionState,
+    oauthSessionSummary,
+    oauthProxyMode,
+    oauthProxyGroupId,
+    oauthCustomProxy,
+    oauthBindProxy,
     manualTokenText,
     sessionJsonText,
     accountGroups,
@@ -506,10 +561,16 @@ export function useAccountsPage() {
     setAccountGroupProxyMode,
     selectAccountGroupProxyGroup,
     setAccountGroupCustomProxyInput,
+    setCredentialBatchText,
+    loadCredentialBatchFile,
+    previewCredentialBatch,
+    clearCredentialBatch,
+    startCredentialBatchImport,
     importManualTokenText,
     importTokenTextFile,
     importSessionJson,
     startOAuthLogin,
+    cancelOAuthLogin,
     openOAuthAuthorizeUrl,
     copyOAuthAuthorizeUrl,
     finishOAuthLogin,
